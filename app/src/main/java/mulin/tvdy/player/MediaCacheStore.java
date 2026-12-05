@@ -6,6 +6,7 @@ import android.util.Log;
 import androidx.annotation.Nullable;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.database.StandaloneDatabaseProvider;
+import androidx.media3.datasource.cache.ContentMetadata;
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
 import androidx.media3.datasource.cache.SimpleCache;
 
@@ -84,6 +85,55 @@ public final class MediaCacheStore {
     }
 
     /**
+     * Whether the media for this key is cached from offset 0 all the way to
+     * the end of the object.
+     * <p>
+     * This is what decides if a cold start can play offline. A CDN signature
+     * expires in hours, so the snapshot's URLs are worthless by the next boot,
+     * but the <em>bytes</em> are not: playback asks the cache first under
+     * {@link #canonicalKey} and, when this returns true, never opens the HTTP
+     * source at all. A partially cached object (the common case - playback
+     * only downloads what it plays) reports false, because the point of the
+     * check is "will this play to the end without the network".
+     *
+     * @param key a {@link #canonicalKey} value
+     */
+    public static boolean isFullyCached(Context context, String key) {
+        return isFullyCached(context, key, 0);
+    }
+
+    /**
+     * Whether the media for this key is cached from offset 0 through the end
+     * of the object, using a recorded byte count as the length.
+     * <p>
+     * The length has to be supplied by the caller: {@code CacheWriter} does not
+     * persist content-length metadata for these CDN responses (verified on the
+     * TV - a completed download still read back length -1), so asking the cache
+     * for the length reports "not cached" for a fully downloaded video. The
+     * prefetcher records what it wrote and that count is what survives in the
+     * snapshot.
+     *
+     * @param expectedBytes bytes the download should have produced, or `0` to
+     *                      fall back to whatever metadata the cache has.
+     */
+    public static boolean isFullyCached(Context context, String key, long expectedBytes) {
+        SimpleCache cache = get(context);
+        if (cache == null || key == null || key.isEmpty()) return false;
+        try {
+            long length = expectedBytes > 0
+                    ? expectedBytes
+                    : ContentMetadata.getContentLength(cache.getContentMetadata(key));
+            // -1 means the length was never recorded (e.g. an open-ended
+            // request), so "fully cached" cannot be established.
+            if (length <= 0) return false;
+            return cache.isCached(key, 0, length);
+        } catch (Exception e) {
+            Log.w(TAG, "cache probe failed for " + key, e);
+            return false;
+        }
+    }
+
+    /**
      * A cache key that survives re-signing.
      * <p>
      * Observed URL shape (from a captured feed):
@@ -97,6 +147,16 @@ public final class MediaCacheStore {
      * from {@code /video/tos/} onward identifies the actual content-addressed
      * file, so that is what the key is built from.
      * <p>
+     * <b>Gateway URLs are the exception, and must be handled explicitly.</b>
+     * {@code www.douyin.com/aweme/v1/play/?...} carries no {@code /video/tos/}
+     * path at all, so the rule above would strip it to the bare endpoint and
+     * collapse <em>every video in the feed onto one key</em> - serving one
+     * video's bytes for another. Since {@code FeedVideo} now prefers the gateway
+     * (see its {@code collectPlayUrls}), that would be the common case, not an
+     * edge one. The media identity lives in the query instead: {@code video_id}
+     * names the file and {@code file_id} the gear, and both were verified
+     * unchanged across two feed fetches that re-signed everything else.
+     * <p>
      * Falls back to the whole path when the marker is absent, so an unfamiliar
      * URL shape is still cached - just less likely to hit after a re-sign.
      */
@@ -104,6 +164,10 @@ public final class MediaCacheStore {
         if (url == null || url.isEmpty()) return url;
         int q = url.indexOf('?');
         String path = q > 0 ? url.substring(0, q) : url;
+
+        if (path.endsWith("/aweme/v1/play/") || path.endsWith("/aweme/v1/play/dash/")) {
+            return gatewayKey(url, path, q);
+        }
 
         int marker = path.indexOf("/video/tos/");
         String stablePath = marker >= 0 ? path.substring(marker) : path;
@@ -120,5 +184,29 @@ public final class MediaCacheStore {
             }
         }
         return extras.length() == 0 ? stablePath : stablePath + extras;
+    }
+
+    /**
+     * Cache key for a {@code /aweme/v1/play/} gateway URL: the endpoint plus the
+     * two query params that identify what it will redirect to. {@code file_id}
+     * is what separates gears - and the two halves of a split stream - while
+     * {@code video_id} is shared by every gear of one aweme, so both are needed.
+     * <p>
+     * The path (not the full URL) is used as the endpoint so the progressive and
+     * DASH gateways do not share an entry.
+     */
+    private static String gatewayKey(String url, String path, int q) {
+        String videoId = null;
+        String fileId = null;
+        if (q > 0) {
+            for (String param : url.substring(q + 1).split("&")) {
+                if (param.startsWith("video_id=")) videoId = param;
+                else if (param.startsWith("file_id=")) fileId = param;
+            }
+        }
+        if (videoId == null && fileId == null) return path;
+        return path + "?" + (videoId != null ? videoId : "")
+                + (videoId != null && fileId != null ? "&" : "")
+                + (fileId != null ? fileId : "");
     }
 }

@@ -88,6 +88,14 @@ public final class FeedRepository {
     private long lastPageRequestAt = 0;
     private int consecutiveAllFilteredBatches = 0;
     private boolean watchedFilterBypass = false;
+    /**
+     * Minimum gap between snapshot writes driven by incoming pages. The file
+     * only needs to be recent enough to start the next session; rewriting it
+     * for every capture is churn on a box this slow - see
+     * {@link #persistSnapshotForColdStart()}.
+     */
+    private static final long SNAPSHOT_WRITE_INTERVAL_MS = 60_000;
+    private long lastSnapshotWriteAt = 0;
 
     private final WatchedAwemeStore watchedStore = WatchedAwemeStore.getInstance();
 
@@ -372,6 +380,14 @@ public final class FeedRepository {
         if (pageRequester == null) return; // No pump wired up: nothing captured.
         android.app.Application app = TvdyApplication.appContext();
         if (app == null) return;
+        // The pump captures a page every few videos, and each commit used to
+        // rewrite the file - measured as 7 full rewrites in 90s on the TV, each
+        // one re-emitting up to 20 items of the same roughly 140KB. Throttling
+        // it costs nothing (the file already holds a playable page) and stops
+        // the periodic churn from racing the prefetch's pinned write.
+        long now = System.currentTimeMillis();
+        if (now - lastSnapshotWriteAt < SNAPSHOT_WRITE_INTERVAL_MS) return;
+        lastSnapshotWriteAt = now;
         try {
             FeedSnapshotStore.write(app, new ArrayList<>(queue));
         } catch (Throwable t) {

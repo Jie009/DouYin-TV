@@ -482,51 +482,65 @@ public final class FeedVideo {
         LinkedHashSet<String> seenPairs = new LinkedHashSet<>();
         List<SplitPlayUrl> pairs = new ArrayList<>();
 
-        // Prefer fid pairing (browser CDN links share fid=).
-        for (UrlHit v : videos) {
-            if (v.fid.isEmpty()) continue;
-            UrlHit bestAudio = null;
-            for (UrlHit a : audios) {
-                if (!v.fid.equals(a.fid)) continue;
-                if (bestAudio == null || a.brKbps < bestAudio.brKbps) bestAudio = a;
+        // The audio to pair with any video that has no fid= to match on. Every
+        // play-gateway URL - video or audio - carries no fid, so this is the
+        // pairing for exactly the candidates we most want; prefer a gateway
+        // audio (not tied to a CDN host) and only then the lowest bitrate.
+        UrlHit fixedAudio = null;
+        for (UrlHit a : audios) {
+            if (fixedAudio == null || betterAudio(a, fixedAudio)) fixedAudio = a;
+        }
+
+        // Gateways first, then H.264 (emulator/soft HEVC often advertises
+        // support but fails douyin hvc1 profiles), then lowest bitrate.
+        List<UrlHit> sortedVideos = new ArrayList<>(videos);
+        sortedVideos.sort(Comparator
+                .comparingInt((UrlHit v) -> v.monotonic ? 0 : 1)
+                .thenComparingInt(v -> v.hevc ? 1 : 0)
+                .thenComparingInt(v -> v.brKbps));
+
+        for (UrlHit v : sortedVideos) {
+            // fid pairing first (browser CDN links of one gear share fid=);
+            // fall back to the single fixed audio otherwise.
+            UrlHit audio = null;
+            if (!v.fid.isEmpty()) {
+                for (UrlHit a : audios) {
+                    if (!v.fid.equals(a.fid)) continue;
+                    if (audio == null || betterAudio(a, audio)) audio = a;
+                }
             }
-            if (bestAudio == null) continue;
-            String key = v.url + "|" + bestAudio.url;
+            if (audio == null) audio = fixedAudio;
+            if (audio == null) break;
+            String key = v.url + "|" + audio.url;
             if (!seenPairs.add(key)) continue;
-            pairs.add(new SplitPlayUrl(v.url, bestAudio.url, v.brKbps, v.hevc));
+            pairs.add(new SplitPlayUrl(v.url, audio.url, v.brKbps, v.hevc));
         }
 
-        // Feed often has media-video-* without media-audio-* path names; audio
-        // lives in bit_rate_audio / audio with ordinary CDN URLs. Pair those
-        // by lowest audio bitrate when fid matching yields nothing.
-        if (pairs.isEmpty() && !videos.isEmpty() && !audios.isEmpty()) {
-            UrlHit bestAudio = audios.get(0);
-            for (UrlHit a : audios) {
-                if (a.brKbps < bestAudio.brKbps) bestAudio = a;
-            }
-            List<UrlHit> sortedVideos = new ArrayList<>(videos);
-            sortedVideos.sort(Comparator.comparingInt(h -> h.brKbps));
-            for (UrlHit v : sortedVideos) {
-                String key = v.url + "|" + bestAudio.url;
-                if (!seenPairs.add(key)) continue;
-                pairs.add(new SplitPlayUrl(v.url, bestAudio.url, v.brKbps, v.hevc));
-            }
-        }
-
-        // Prefer H.264 first (emulator/soft HEVC often advertises support but fails
-        // Douyin hvc1 profiles); among same codec, lowest br first.
-        pairs.sort(Comparator
-                .comparingInt((SplitPlayUrl s) -> s.hevc ? 1 : 0)
-                .thenComparingInt(s -> s.videoBrKbps));
+        // No re-sort: pairs come out in sortedVideos order, which is already
+        // gateway-first, then H.264, then lowest bitrate - the order the caller
+        // walks them in. Re-sorting on (hevc, br) here would put a direct mirror
+        // ahead of a gateway and reintroduce the 403 burn this ordering fixes.
         if (pairs.size() > 8) {
             return new ArrayList<>(pairs.subList(0, 8));
         }
         return pairs;
     }
 
+    /** Whether {@code candidate} is a better audio pick than {@code incumbent}. */
+    private static boolean betterAudio(UrlHit candidate, UrlHit incumbent) {
+        if (candidate.monotonic != incumbent.monotonic) return candidate.monotonic;
+        return candidate.brKbps < incumbent.brKbps;
+    }
+
     /**
      * Collects demuxed video tracks ({@code media-video-*}) and audio tracks
      * from {@code bit_rate_audio} / {@code audio} (forced) plus path heuristics.
+     * <p>
+     * Also adds the {@code /aweme/v1/play/dash/} gateway for each gear that has
+     * a split video track: the direct {@code media-video-*} mirror 403s whenever
+     * the identity was issued a dead CDN host, while the gateway resolves to the
+     * same track and works (verified 2026-10-31, alongside
+     * {@link #collectPlayUrls}'s muxed gateway).
      */
     private static void collectSplitCandidates(JSONObject video,
                                                List<UrlHit> videos, List<UrlHit> audios) {
@@ -550,6 +564,9 @@ public final class FeedVideo {
                 collectAddrUrls(br.optJSONObject("play_addr_265"), brKbps, TrackKind.VIDEO, videos, audios);
                 collectAddrUrls(br.optJSONObject("play_addr_bytevc1"), brKbps, TrackKind.VIDEO, videos, audios);
                 collectAddrUrls(br.optJSONObject("play_addr_h265"), brKbps, TrackKind.VIDEO, videos, audios);
+                boolean hevc = br.optInt("is_h265", 0) == 1
+                        || br.optInt("is_bytevc1", 0) == 1;
+                addSplitVideoGateway(br.optJSONObject("play_addr"), brKbps, hevc, videos);
             }
         }
 
@@ -662,23 +679,81 @@ public final class FeedVideo {
         return false;
     }
 
+    /**
+     * Registers a gear's {@code /aweme/v1/play/dash/} gateway as a split video
+     * track, when the gear carries one, so a dead CDN host cannot strand the
+     * split path. Skips gears with no split video track — their gateway is the
+     * muxed one, already handled by {@link #collectPlayUrls}.
+     * <p>
+     * {@code hevc} is passed in rather than sniffed from the URL because the
+     * gateway carries no {@code hvc1}/{@code avc1} marker: inferring it here
+     * would label an HEVC gear as H.264, and {@code PlayerActivity} gates HEVC
+     * on {@code HevcCapability.isSupported()} — so a device without HEVC would
+     * pick the gateway believing it was safe to decode.
+     */
+    private static void addSplitVideoGateway(JSONObject playAddr, int brKbps, boolean hevc,
+                                             List<UrlHit> videos) {
+        if (playAddr == null) return;
+        List<String> urls = urlsFromUrlListField(playAddr.opt("url_list"));
+        boolean hasSplitTrack = false;
+        for (String u : urls) {
+            if (u.toLowerCase(Locale.US).contains("media-video-")) {
+                hasSplitTrack = true;
+                break;
+            }
+        }
+        if (!hasSplitTrack) return;
+        for (String u : urls) {
+            if (isDashGateway(u)) {
+                videos.add(new UrlHit(u, brKbps > 0 ? brKbps : 99999, hevc, ""));
+                return;
+            }
+        }
+    }
+
+    /**
+     * True for the split-stream gateway {@code /aweme/v1/play/dash/}. Unlike
+     * the progressive {@link #isPlayGateway}, this serves one video track, so
+     * the codec (H.264 vs hvc1) is not knowable from the URL — callers infer it
+     * from the gear.
+     */
+    static boolean isDashGateway(String url) {
+        if (url == null) return false;
+        int q = url.indexOf('?');
+        String path = q > 0 ? url.substring(0, q) : url;
+        return path.endsWith("/aweme/v1/play/dash/");
+    }
+
     private static final class UrlHit {
         final String url;
         final int brKbps;
         final boolean hevc;
         final String fid;
+        /** A play gateway ({@code /aweme/v1/play/} or {@code /play/dash/}). */
+        final boolean monotonic;
 
         UrlHit(String url, int brKbps, boolean hevc, String fid) {
             this.url = url;
             this.brKbps = brKbps;
             this.hevc = hevc;
             this.fid = fid != null ? fid : "";
+            this.monotonic = isPlayGateway(url) || isDashGateway(url);
         }
     }
 
     /**
      * Muxed progressive MP4 candidates. Prefer H.264 + lowest bitrate — emulator
      * / weak TV boxes often choke on HEVC even when a decoder is advertised.
+     * <p>
+     * <b>Play-gateway links rank above direct CDN mirrors.</b> Every
+     * {@code url_list} here carries a {@code www.douyin.com/aweme/v1/play/}
+     * link alongside its direct CDN mirrors, and the gateway is the only one not
+     * bound to a CDN host. Measured on 2026-10-31: direct {@code douyinvod.com}
+     * mirrors returned 403 for every item in a captured feed while the gateway
+     * for the <em>same item</em> answered 206, because the CDN host douyin hands
+     * back is a per-identity lottery — 7 of 8 freshly registered identities were
+     * issued a host that 403s every request. The gateway 302s to a properly
+     * signed CDN URL and always worked. See {@link #isPlayGateway}.
      */
     private static List<String> collectPlayUrls(JSONObject video) {
         LinkedHashSet<String> seenKeys = new LinkedHashSet<>();
@@ -714,21 +789,47 @@ public final class FeedVideo {
         addMuxed(video.optJSONObject("play_addr"), -1, topHevc, seenKeys, scored);
 
         scored.sort(Comparator
+                // Codec first, deliberately ahead of the gateway preference:
+                // PlayerActivity gates HEVC by sniffing the URL for hvc1/bytevc1,
+                // and a gateway URL carries no codec marker. A gateway ranked
+                // first could therefore hand an HEVC-only file to a device that
+                // said it cannot decode one. Keeping codec first leaves HEVC
+                // gateways where they already were - last resort.
                 .comparingInt((ScoredUrl s) -> s.hevc ? 1 : 0) // H.264 first
+                // Within a codec, the gateway is not tied to a CDN host, so it
+                // survives an identity issued a dead one; try it before any
+                // direct mirror, whose failure costs the whole retry ladder.
+                .thenComparing((ScoredUrl s) -> s.monotonic ? 0 : 1)
                 .thenComparingInt((ScoredUrl s) -> s.brKbps)
                 .thenComparing((ScoredUrl s) -> -scorePlayUrl(s.url)));
 
         List<String> ordered = new ArrayList<>(scored.size());
         for (ScoredUrl s : scored) {
             // Skip pure split tracks here — those go through splitCandidates.
+            // The /play/dash/ gateway belongs to that path too: it serves one
+            // video track, so taking it as muxed would silently drop the audio.
             String lower = s.url.toLowerCase(Locale.US);
             if (lower.contains("media-video-") || lower.contains("media-audio-")) continue;
+            if (isDashGateway(s.url)) continue;
             ordered.add(s.url);
         }
         if (ordered.size() > 12) {
             return new ArrayList<>(ordered.subList(0, 12));
         }
         return ordered;
+    }
+
+    /**
+     * True for the {@code /aweme/v1/play/} gateway — douyin's own redirector,
+     * which is resolved per request rather than pinned to a CDN host. The
+     * {@code /aweme/v1/play/dash/} variant is the split-stream counterpart and
+     * is deliberately excluded: it is a DASH manifest, not a progressive file.
+     */
+    static boolean isPlayGateway(String url) {
+        if (url == null) return false;
+        int q = url.indexOf('?');
+        String path = q > 0 ? url.substring(0, q) : url;
+        return path.endsWith("/aweme/v1/play/");
     }
 
     private static void addMuxed(JSONObject urlHolder, int brKbps, boolean hevc,
@@ -741,7 +842,7 @@ public final class FeedVideo {
             if (br <= 0) br = brKbps > 0 ? brKbps : 50_000;
             String lower = url.toLowerCase(Locale.US);
             boolean urlHevc = hevc || lower.contains("hvc1") || lower.contains("bytevc1");
-            scored.add(new ScoredUrl(url, br, urlHevc));
+            scored.add(new ScoredUrl(url, br, urlHevc, isPlayGateway(url)));
         }
     }
 
@@ -749,11 +850,14 @@ public final class FeedVideo {
         final String url;
         final int brKbps;
         final boolean hevc;
+        /** The {@code /aweme/v1/play/} gateway: works regardless of CDN host. */
+        final boolean monotonic;
 
-        ScoredUrl(String url, int brKbps, boolean hevc) {
+        ScoredUrl(String url, int brKbps, boolean hevc, boolean monotonic) {
             this.url = url;
             this.brKbps = brKbps;
             this.hevc = hevc;
+            this.monotonic = monotonic;
         }
     }
 

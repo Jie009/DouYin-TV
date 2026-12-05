@@ -29,9 +29,25 @@ final class DouyinPlaybackRegistry {
         return null;
     }
 
+    /**
+     * The {@code /aweme/v1/play/} redirector is the same path for
+     * <em>every</em> video, so the path-only fallback below must not be applied
+     * to it: two different videos' gateway URLs would "match" and the second
+     * would be served the first's awemeId, i.e. the wrong Referer. Their
+     * identity is in the query instead — {@code video_id} names the file and
+     * {@code file_id} the gear.
+     */
     private static boolean samePlayResource(String a, String b) {
         if (a == null || b == null) return false;
         if (a.equals(b)) return true;
+        if (isGatewayPath(a) || isGatewayPath(b)) {
+            String videoA = queryParam(a, "video_id");
+            String videoB = queryParam(b, "video_id");
+            String fileA = queryParam(a, "file_id");
+            String fileB = queryParam(b, "file_id");
+            return !videoA.isEmpty() && videoA.equals(videoB)
+                    && !fileA.isEmpty() && fileA.equals(fileB);
+        }
         String pathA = pathOnly(a);
         String pathB = pathOnly(b);
         if (!pathA.isEmpty() && pathA.equals(pathB)) return true;
@@ -39,6 +55,11 @@ final class DouyinPlaybackRegistry {
         String fidB = queryParam(b, "fid");
         return !fidA.isEmpty() && fidA.equals(fidB)
                 && pathA.contains("media-") == pathB.contains("media-");
+    }
+
+    private static boolean isGatewayPath(String url) {
+        String path = pathOnly(url);
+        return path.endsWith("/aweme/v1/play/") || path.endsWith("/aweme/v1/play/dash/");
     }
 
     private static String pathOnly(String url) {
