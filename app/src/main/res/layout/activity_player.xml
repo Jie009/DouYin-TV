@@ -368,6 +368,55 @@
 
         </LinearLayout>
 
+        <!-- Account-owned lists. Visible only once logged in (see
+             PlayerActivity#rebuildMenuItems) - each needs a valid session
+             cookie, and the rows would only fail with a signer error
+             otherwise. -->
+        <LinearLayout
+            android:id="@+id/featureMenuCollect"
+            style="@style/FeatureMenuRow"
+            android:visibility="gone">
+
+            <ImageView
+                style="@style/FeatureMenuIcon"
+                android:src="@drawable/ic_collect" />
+
+            <TextView
+                style="@style/FeatureMenuLabel"
+                android:text="收藏列表" />
+
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/featureMenuLikes"
+            style="@style/FeatureMenuRow"
+            android:visibility="gone">
+
+            <ImageView
+                style="@style/FeatureMenuIcon"
+                android:src="@drawable/ic_like" />
+
+            <TextView
+                style="@style/FeatureMenuLabel"
+                android:text="喜欢列表" />
+
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/featureMenuHistory"
+            style="@style/FeatureMenuRow"
+            android:visibility="gone">
+
+            <ImageView
+                style="@style/FeatureMenuIcon"
+                android:src="@drawable/ic_history" />
+
+            <TextView
+                style="@style/FeatureMenuLabel"
+                android:text="历史观看" />
+
+        </LinearLayout>
+
         <LinearLayout
             android:id="@+id/featureMenuLogout"
             style="@style/FeatureMenuRow"
@@ -552,5 +601,7 @@
     </FrameLayout>
 
     <include layout="@layout/overlay_creator_grid" />
+
+    <include layout="@layout/overlay_video_list" />
 
 </FrameLayout>

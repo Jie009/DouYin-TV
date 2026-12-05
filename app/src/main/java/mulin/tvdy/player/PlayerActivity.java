@@ -69,6 +69,7 @@ import mulin.tvdy.DeviceUtils;
 import mulin.tvdy.DouyinConstants;
 import mulin.tvdy.R;
 import mulin.tvdy.StartupTrace;
+import mulin.tvdy.WebViewPumpWarmup;
 import mulin.tvdy.auth.CookieHandoffServer;
 import mulin.tvdy.auth.CookieImportHelper;
 import mulin.tvdy.auth.LoginStatusChecker;
@@ -80,6 +81,7 @@ import mulin.tvdy.data.CreatorVideoRepository;
 import mulin.tvdy.data.FeedRepository;
 import mulin.tvdy.data.FeedSnapshotStore;
 import mulin.tvdy.data.FeedVideo;
+import mulin.tvdy.data.ScopedVideoRepository;
 import mulin.tvdy.data.WatchedAwemeStore;
 import mulin.tvdy.pump.FeedPumpController;
 
@@ -108,7 +110,9 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
 
     private enum PlaybackMode {
         FEED,
-        CREATOR
+        CREATOR,
+        /** Playing an account-scoped list (喜欢/历史/收藏夹) from the menu. */
+        LIST
     }
 
     private static final String TAG = "PlayerActivity";
@@ -170,6 +174,75 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
     private static final String EXTRA_PERIODIC_PROBE = "tvdy_periodic_probe";
     /** Diagnostic: bypass the media byte cache to A/B a colour problem. */
     private static final String EXTRA_NO_MEDIA_CACHE = "tvdy_no_media_cache";
+    /**
+     * Diagnostic: exercise {@link mulin.tvdy.data.FeedApi} once at startup and
+     * log the outcome, without changing how the app gets its feed. This is how
+     * the native path is verified against the real server (and against whatever
+     * IP this box is behind) before anything depends on it.
+     */
+    private static final String EXTRA_NATIVE_FEED_PROBE = "tvdy_native_feed_probe";
+    /**
+     * Diagnostic: run the native {@link LoginStatusChecker} once at startup even
+     * when no session cookie is saved, and log which of the three verdicts it
+     * reached. Same purpose as {@link #EXTRA_NATIVE_FEED_PROBE}: it exercises the
+     * real endpoint against the real server without changing what the app shows,
+     * so the signed-out path is verifiable on a box with no account on it.
+     */
+    private static final String EXTRA_LOGIN_PROBE = "tvdy_login_probe";
+    /**
+     * Diagnostic: pretend the snapshot is unusable, so the pump is the only
+     * source of the first video. This is the measurement that decides whether a
+     * native feed client is worth wiring in at all — with a snapshot present the
+     * pump is off the critical path entirely (first frame comes off disk), so
+     * comparing native-vs-pump only means anything on the no-snapshot path.
+     */
+    private static final String EXTRA_NO_SNAPSHOT = "tvdy_no_snapshot";
+    /**
+     * Diagnostic: run the {@link mulin.tvdy.data.FeedBackfill} fill even when a
+     * usable snapshot exists, so the native endpoint's per-page shape
+     * (items per {@code refresh_index}) can be read off logcat without waiting
+     * for a snapshot to expire. Log only — it writes a snapshot at the end,
+     * which is what the normal path does anyway.
+     */
+    private static final String EXTRA_NATIVE_BACKFILL = "tvdy_native_backfill";
+    /**
+     * Diagnostic: run {@link mulin.tvdy.data.FeedWalkProbe} — a back-to-back
+     * walk of {@code N} native feed pages — <em>instead of</em> the pump, and
+     * log the page sizes and latencies. Takes an {@code int}, so it must be
+     * passed with {@code --ei}, not {@code -e}: a plain {@code -e} arrives as a
+     * String and {@code getIntExtra} then reads the default of 0.
+     * <p>
+     * This is step 0 of {@code docs/native-api-migration.md} and the last open
+     * question about the native path: whether {@code tab/feed} can sustain
+     * pagination or only ever yields a page or two. The pump is skipped because
+     * both share {@code FeedApi}'s single-flight client and the TV's one link,
+     * so a concurrent run would measure neither.
+     */
+    private static final String EXTRA_NATIVE_WALK = "tvdy_native_walk";
+    /**
+     * Step 2 of {@code docs/native-api-migration.md}: run
+     * {@code FeedPumpController} in its native transport mode, i.e. fetch the
+     * feed with {@link mulin.tvdy.data.FeedApi} and never construct the WebView.
+     * See {@code FeedPumpController.nativeTransport} — the mode lives on the
+     * pump because the pump is the router, and only its transport changes.
+     * <p>
+     * <b>This is now the default</b> (2026-10-31): the native transport is what
+     * the app does unless {@link #EXTRA_WEBVIEW_FEED} asks for the old path.
+     * {@code --ez tvdy_native_feed true} still works and is now a no-op
+     * relative to the default, kept because it is what the migration doc and
+     * every existing measurement command use.
+     */
+    private static final String EXTRA_NATIVE_FEED = "tvdy_native_feed";
+    /**
+     * Opt back into the WebView pump. The native transport is the default, so
+     * this is the only way to get the SPA path; it exists because that path is
+     * still the reference the native numbers are measured against, and because
+     * two features are not migrated yet (watch-history sync, {@code reportPlay}
+     * — both bail on a null WebView).
+     * <p>
+     * Boolean, so {@code --ez}.
+     */
+    private static final String EXTRA_WEBVIEW_FEED = "tvdy_webview_feed";
     private static final long STARTUP_TIMEOUT_PHONE_MS = 45_000;
     private static final long STARTUP_TIMEOUT_TV_MS = 120_000;
     private static final int MAX_STARTUP_RETRIES = 3;
@@ -214,6 +287,9 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
     private final Map<String, Integer> splitCandidateIndex = new HashMap<>();
 
     private FeedPumpController pump;
+
+    /** Diagnostic: set from {@link #EXTRA_NO_SNAPSHOT} for the no-snapshot A/B. */
+    private boolean noSnapshot;
     private DouyinHttpDataSource.Factory httpDataSourceFactory;
     private ProgressiveMediaSource.Factory progressiveSourceFactory;
     private ExoPlayer player;
@@ -232,6 +308,19 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
      * before the pump's fresh data arrives. See {@link #onPlayerError}.
      */
     private int snapshotSourcedItems = 0;
+    /**
+     * Which of those items came off the snapshot, by {@code awemeId}. The
+     * count alone cannot answer "is <em>this</em> video's link stale", which
+     * is what {@link #onPlayerError} needs to stop burning candidate retries
+     * on a capture whose signature has expired.
+     */
+    private final java.util.Set<String> snapshotAwemeIds = new java.util.HashSet<>();
+    /**
+     * Snapshot items whose media is fully on disk (the pinned one). These are
+     * the only snapshot entries that can still play a day later, because the
+     * bytes survive what the signed URL does not.
+     */
+    private final java.util.Set<String> snapshotCachedIds = new java.util.HashSet<>();
     private long startupTimeoutMs;
     private boolean pendingStartupLoginCheck = false;
     private FrameLayout slideHost;
@@ -276,6 +365,9 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
     private View featureMenuLogin;
     private TextView featureMenuLoginText;
     private View featureMenuLogout;
+    private View featureMenuCollect;
+    private View featureMenuLikes;
+    private View featureMenuHistory;
     private View cookieLoginOverlay;
     private View handoffRow;
     private ImageView handoffQrImage;
@@ -318,12 +410,39 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
     private boolean creatorGridAwaitingPumpData;
     private RecyclerView creatorGridList;
     private CreatorGridAdapter creatorGridAdapter;
+
+    private final ScopedVideoRepository scopedRepository = ScopedVideoRepository.getInstance();
+
+    /** Grid overlay for 喜欢列表 / 历史观看 / one 收藏 folder's videos. */
+    private boolean userListVisible = false;
+    private View userListOverlay;
+    private TextView userListTitle;
+    private TextView userListCount;
+    private View userListContent;
+    private View userListLoadingPanel;
+    private LottieAnimationView userListLoading;
+    private RecyclerView userListRecycler;
+    private CreatorGridAdapter userListAdapter;
+    private boolean userListAwaitingPumpData;
     private FeedVideo feedAnchorVideo;
     private long feedAnchorPositionMs;
     /** Ignores stale end-of-item events while rebuilding feed anchor playlist. */
     private long ignorePlaybackEndedUntilMs = 0;
     /** True while a natural-end auto-advance is already queued (END_OF_MEDIA_ITEM + STATE_ENDED). */
     private boolean playbackEndedAdvancePending = false;
+
+    /**
+     * Held as a field (rather than an inline lambda) so {@link #onDestroy} can
+     * unregister it — {@code creatorRepository}'s listener above is leaked the
+     * same way and should not be copied here.
+     */
+    private final ScopedVideoRepository.Listener scopedListener =
+            new ScopedVideoRepository.Listener() {
+                @Override
+                public void onScopedVideosChanged(int size) {
+                    onUserListVideosChanged(size);
+                }
+            };
 
     private final Runnable hideControlsRunnable = this::hideControls;
     private final Runnable startupTimeoutRunnable = this::onStartupTimeout;
@@ -351,6 +470,18 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         StartupTrace.mark("PlayerActivity.onCreate enter");
+        // Read here, at the very top, because Application.onCreate already
+        // posted the WebView warmup to this looper and it checks this flag when
+        // it runs. Everything else about the native mode is resolved further
+        // down, once the intent extras are read as a block.
+        //
+        // Must agree with the FeedPumpController.nativeTransport assignment
+        // below, which resolves the same two extras - a disagreement would
+        // leave the warmup either warming a WebView the pump never builds, or
+        // skipping the warmup for a pump that does. Kept as one expression
+        // rather than a field: the getIntent() reads are cheap and this runs
+        // before there is anywhere to store it.
+        WebViewPumpWarmup.disabled = nativeFeedResolved();
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         enableImmersiveMode();
@@ -393,6 +524,9 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
         featureMenuLogin = findViewById(R.id.featureMenuLogin);
         featureMenuLoginText = findViewById(R.id.featureMenuLoginText);
         featureMenuLogout = findViewById(R.id.featureMenuLogout);
+        featureMenuCollect = findViewById(R.id.featureMenuCollect);
+        featureMenuLikes = findViewById(R.id.featureMenuLikes);
+        featureMenuHistory = findViewById(R.id.featureMenuHistory);
 
         cookieLoginOverlay = findViewById(R.id.cookieLoginOverlay);
         handoffRow = findViewById(R.id.handoffRow);
@@ -405,11 +539,62 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
         rebuildMenuItems();
 
         setupCreatorGrid();
+
+        setupUserLists();
         StartupTrace.mark("onCreate: creator grid ready");
 
         WatchedAwemeStore.getInstance().init(this);
         StartupTrace.mark("onCreate: watched store ready");
+
+        // Read the diagnostic extras before anything consults them. These used
+        // to be parsed further down (just above the pump construction), which
+        // silently made every extra that an *earlier* call site reads a no-op -
+        // the first no-snapshot A/B reported "primed from snapshot" while
+        // claiming the snapshot was disabled.
+        noSnapshot = getIntent().getBooleanExtra(EXTRA_NO_SNAPSHOT, false);
+        if (noSnapshot) {
+            StartupTrace.mark("DIAG: snapshot DISABLED, pump is the only source");
+        }
+        if (getIntent().getBooleanExtra(EXTRA_NATIVE_FEED_PROBE, false)) {
+            probeNativeFeed();
+        }
+        if (getIntent().getBooleanExtra(EXTRA_LOGIN_PROBE, false)) {
+            probeNativeLogin();
+        }
+
         primeRepositoryFromSnapshot();
+
+        // Only does anything when the snapshot that primeRepositoryFromSnapshot
+        // just tried to read is missing or expired — i.e. when the next cold
+        // start would otherwise boot the SPA. Started here, before the pump, so
+        // its requests are interleaved with the SPA boot rather than queued
+        // behind it; both are background work on the same link.
+        //
+        // Note this asks the store, not `snapshotSourcedItems`: a snapshot that
+        // was read but filtered out entirely (every item already watched) still
+        // leaves the launch falling back to the pump, and priming resets the
+        // repository in exactly that case.
+        // Read before the backfill and the pump, since it gates both. See
+        // EXTRA_NATIVE_WALK: with a walk running, this launch is a measurement
+        // and neither of the two feed sources should be competing for the link.
+        int nativeWalkPages = getIntent().getIntExtra(EXTRA_NATIVE_WALK, 0);
+        boolean nativeFeedEnabled = nativeFeedResolved();
+        if (nativeWalkPages > 0) {
+            StartupTrace.mark("DIAG: native walk ENABLED pages=" + nativeWalkPages);
+            mulin.tvdy.data.FeedWalkProbe.start(this, nativeWalkPages);
+        } else if (nativeFeedEnabled) {
+            // The pump's native transport owns FeedApi's single-flight client,
+            // so the backfill — which shares it and would only write the
+            // snapshot this is about to fill anyway — must not also start.
+            StartupTrace.mark("DIAG: native feed ENABLED, backfill skipped");
+        } else {
+            boolean forceBackfill = getIntent().getBooleanExtra(EXTRA_NATIVE_BACKFILL, false);
+            mulin.tvdy.data.FeedBackfill.suppressAbandon = forceBackfill;
+            boolean backfill = mulin.tvdy.data.FeedBackfill.start(this, forceBackfill);
+            if (backfill) {
+                StartupTrace.mark("backfill: native fill started");
+            }
+        }
 
         // Only re-verify a saved session on startup; anonymous use is the
         // default and never prompts the user to log in.
@@ -436,6 +621,10 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
                 getIntent().getIntExtra(EXTRA_JINGXUAN_FALLBACK_MS, 0);
         FeedPumpController.periodicProbe =
                 getIntent().getBooleanExtra(EXTRA_PERIODIC_PROBE, false);
+        FeedPumpController.nativeTransport = nativeFeedEnabled;
+        if (nativeFeedEnabled) {
+            StartupTrace.mark("DIAG: pump native transport (no WebView)");
+        }
         if (FeedPumpController.skipHookInjection) {
             StartupTrace.mark("DIAG: hook injection DISABLED");
         }
@@ -469,7 +658,15 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             pump.setLoggedIn(true);
             syncLoginUiWithSession();
         }
-        pump.start((ViewGroup) findViewById(R.id.playerRoot));
+        // The controller is started on every path — what differs is its
+        // transport, which is `nativeTransport` for the native feed and a
+        // WebView otherwise. Skipped for the walk, which measures the endpoint
+        // and must not have anything else competing for the TV's one link.
+        if (nativeWalkPages > 0) {
+            StartupTrace.mark("DIAG: pump start SKIPPED (native walk)");
+        } else {
+            pump.start((ViewGroup) findViewById(R.id.playerRoot));
+        }
 
         // Session cookies are injected per-request in DouyinHttpDataSource.
         httpDataSourceFactory = new DouyinHttpDataSource.Factory(this);
@@ -580,6 +777,18 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
                         + " mode=" + playbackModeLabel(current)
                         + " url=" + playbackUrlFor(current)
                         + " errorCode=" + error.errorCode, error);
+                // A snapshot item that is not cached will 403 on every
+                // candidate: the whole capture shares one signing time. Trying
+                // them all costs ~6 black frames per video before anything is
+                // decided - measured at 32s on the TV when the first video's
+                // media ran out mid-playback - so hand over to the pump on the
+                // first failure instead of walking the rest of the queue.
+                if (splashVisible && isStaleSnapshotItem(current)) {
+                    Log.w(TAG, "snapshot item has no cached media, not retrying awemeId="
+                            + (current != null ? current.awemeId : "?"));
+                    abandonSnapshotAndWaitForPump();
+                    return;
+                }
                 if (retryCurrentWithNextCandidate()) return;
                 // A snapshot item whose candidates are all exhausted is not
                 // worth advancing past: the whole snapshot shares one capture
@@ -641,6 +850,7 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
 
         repository.addListener(this);
         creatorRepository.addListener(this::onCreatorVideosChanged);
+        scopedRepository.addListener(scopedListener);
         startInitialPlayback();
         StartupTrace.mark("PlayerActivity.onCreate exit");
     }
@@ -774,21 +984,144 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
      * snapshot whose signed CDN links have expired degrades to the previous
      * behaviour (candidate retry, then fresh data) rather than breaking.
      */
-    private void primeRepositoryFromSnapshot() {
+    /**
+     * Diagnostic only (see {@link #EXTRA_NATIVE_FEED_PROBE}): asks
+     * {@link mulin.tvdy.data.FeedApi} for one feed page and logs whether the
+     * WebView-free path works from this device, on this network, right now.
+     * <p>
+     * Deliberately does <em>not</em> touch {@code FeedRepository} — it must be
+     * possible to run this against a normal session without perturbing the
+     * pump's own pagination cursors, which is also why it is safe to leave the
+     * default behaviour untouched. What it establishes is narrow but decisive:
+     * whether the unsigned, {@code Referer}-only request is accepted here.
+     */
+    private void probeNativeFeed() {
+        boolean identity = mulin.tvdy.data.FeedApi.hasIdentity();
+        StartupTrace.mark("DIAG: native feed probe start, hasIdentity=" + identity);
+        mulin.tvdy.data.FeedApi.requestFeedPage(1, 10, new mulin.tvdy.data.FeedApi.Callback() {
+            @Override
+            public void onPage(org.json.JSONObject root, org.json.JSONArray awemeList, String url) {
+                int n = awemeList != null ? awemeList.length() : 0;
+                String firstId = "";
+                if (n > 0 && awemeList.optJSONObject(0) != null) {
+                    firstId = awemeList.optJSONObject(0).optString("aweme_id", "");
+                }
+                StartupTrace.mark("DIAG: native feed OK items=" + n + " firstId=" + firstId);
+                Log.i(TAG, "native feed probe OK items=" + n + " firstId=" + firstId
+                        + " hasMore=" + root.optInt("has_more", -1));
+            }
+
+            @Override
+            public void onFailed(String reason, boolean blocked) {
+                StartupTrace.mark("DIAG: native feed FAILED blocked=" + blocked + " reason=" + reason);
+                Log.w(TAG, "native feed probe FAILED blocked=" + blocked + " reason=" + reason);
+            }
+        });
+    }
+
+    /**
+     * Cookie <b>names</b> only, never values — enough to see whether the jar
+     * holds a session ({@code sessionid}, {@code sid_tt}, {@code uid_tt}) and
+     * whether a login that "succeeded" actually left those behind, without
+     * putting any credential into logcat.
+     */
+    private String cookieNamesForDiagnostics() {
         try {
-            java.util.List<mulin.tvdy.data.FeedVideo> videos = FeedSnapshotStore.read(this);
+            String cookie = CookieManager.getInstance().getCookie(DouyinConstants.FEED_URL);
+            if (cookie == null || cookie.isEmpty()) return "(empty)";
+            StringBuilder names = new StringBuilder();
+            for (String pair : cookie.split(";")) {
+                int eq = pair.indexOf('=');
+                String name = (eq > 0 ? pair.substring(0, eq) : pair).trim();
+                if (name.isEmpty()) continue;
+                if (names.length() > 0) names.append(',');
+                names.append(name);
+            }
+            return names.toString();
+        } catch (Exception e) {
+            return "(error " + e.getClass().getSimpleName() + ")";
+        }
+    }
+
+    /**
+     * Diagnostic only (see {@link #EXTRA_LOGIN_PROBE}): runs the native
+     * {@link LoginStatusChecker} against the real server and logs which verdict
+     * it reached, without touching {@link #setLoginState} — so it can run on a
+     * box with no account and still report the signed-out path truthfully.
+     * <p>
+     * This is the on-device half of the verification; the parsing half is pinned
+     * offline by {@code LoginStatusCheckerTest} against the bodies measured here.
+     */
+    private void probeNativeLogin() {
+        StartupTrace.mark("DIAG: native login probe start, hasSavedSession=" + hasSavedSession());
+        StartupTrace.mark("DIAG: cookie names = " + cookieNamesForDiagnostics());
+        new LoginStatusChecker().check(new LoginStatusChecker.Callback() {
+            @Override
+            public void onResult(boolean loggedIn, String nickname, String avatarUrl) {
+                // Nickname is the account's own display name, so it is never
+                // logged - only whether one came back.
+                StartupTrace.mark("DIAG: native login OK loggedIn=" + loggedIn
+                        + " hasNickname=" + (nickname != null && !nickname.isEmpty())
+                        + " hasAvatar=" + (avatarUrl != null));
+            }
+
+            @Override
+            public void onCheckFailed() {
+                StartupTrace.mark("DIAG: native login INDETERMINATE (no verdict)");
+            }
+        });
+    }
+
+    private void primeRepositoryFromSnapshot() {
+        // Diagnostic A/B only (see EXTRA_NO_SNAPSHOT). Skips the read, never
+        // deletes the file, so the normal fast path is intact on the next launch.
+        if (noSnapshot) return;
+        try {
+            FeedSnapshotStore.Pin[] pinOut = new FeedSnapshotStore.Pin[1];
+            java.util.List<mulin.tvdy.data.FeedVideo> videos = FeedSnapshotStore.read(this, pinOut);
             if (videos == null || videos.isEmpty()) return;
+            FeedSnapshotStore.Pin pin = pinOut[0];
+
+            // The file's URLs may be days old; what decides whether it can play
+            // is whether its pinned media is on disk. Anything whose bytes are
+            // NOT cached is only worth using while its signature is fresh, and
+            // the file does not record when that was - only the cache can say.
+            java.util.List<mulin.tvdy.data.FeedVideo> cached = new java.util.ArrayList<>();
+            java.util.List<mulin.tvdy.data.FeedVideo> uncached = new java.util.ArrayList<>();
+            for (mulin.tvdy.data.FeedVideo v : videos) {
+                // The pinned item is the only one whose completeness was
+                // recorded at write time; anything else can only be judged by
+                // the cache's own (unreliable) metadata.
+                boolean isPinned = pin != null && pin.awemeId.equals(v.awemeId);
+                if (isSnapshotMediaCached(v, isPinned ? pin : null)) cached.add(v);
+                else uncached.add(v);
+            }
+            // Pin-cached first so the very first item costs no network at all.
+            java.util.List<mulin.tvdy.data.FeedVideo> ordered = new java.util.ArrayList<>(videos.size());
+            ordered.addAll(cached);
+            ordered.addAll(uncached);
+
             int before = repository.bufferSize();
             // Blocking: the whole point of the snapshot is to have the first
             // item ready before ExoPlayer is built, and a cross-thread round
             // trip here would only add latency to the path we are trying to
             // shorten. The videos arrive already distilled, so this is a few
             // tens of milliseconds - see FeedSnapshotStore.
-            repository.addVideosBlocking(videos);
+            repository.addVideosBlocking(ordered);
             int accepted = Math.max(0, repository.bufferSize() - before);
             snapshotSourcedItems = accepted;
+            snapshotAwemeIds.clear();
+            snapshotCachedIds.clear();
+            for (mulin.tvdy.data.FeedVideo v : ordered) {
+                snapshotAwemeIds.add(v.awemeId);
+            }
+            for (mulin.tvdy.data.FeedVideo v : cached) {
+                snapshotCachedIds.add(v.awemeId);
+            }
             StartupTrace.mark("startup: repository primed from snapshot n=" + videos.size()
                     + " accepted=" + accepted
+                    + " cached=" + cached.size()
+                    + " pinned=" + (pin != null ? "yes" : "no")
                     + " buffer=" + repository.bufferSize());
             if (before > 0) {
                 // Warm restart: the process outlived the last Activity, so the
@@ -818,6 +1151,52 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
     }
 
     /**
+     * A snapshot item that came off the disk file but whose media is not
+     * cached, i.e. one that can only play if its stored URL happens to still
+     * be signed. Any failure from such an item means the capture has expired,
+     * so there is nothing to retry.
+     */
+    private boolean isStaleSnapshotItem(@Nullable FeedVideo video) {
+        if (video == null || !snapshotAwemeIds.contains(video.awemeId)) return false;
+        return !snapshotCachedIds.contains(video.awemeId);
+    }
+
+    /**
+     * Whether this snapshot item's media is fully on disk, so it will play
+     * without the network despite its expired signature.
+     * <p>
+     * Split streams need both tracks; checking only the video would start
+     * playback and then stall with sound and no picture.
+     */
+    private boolean isSnapshotMediaCached(@Nullable FeedVideo video,
+                                          @Nullable FeedSnapshotStore.Pin pin) {
+        if (video == null) return false;
+        try {
+            if (pin != null) {
+                // Written by the prefetcher, so the expected byte counts are
+                // known and the check does not depend on cache metadata.
+                return MediaCacheStore.isFullyCached(this, pin.videoKey, pin.videoBytes)
+                        && (pin.audioKey == null
+                        || MediaCacheStore.isFullyCached(this, pin.audioKey, pin.audioBytes));
+            }
+            FeedVideo.SplitPlayUrl split = video.hasSplitStream()
+                    ? MediaPrefetcher.pickPreferredSplit(video) : null;
+            if (split != null) {
+                return MediaCacheStore.isFullyCached(this, MediaCacheStore.canonicalKey(split.videoUrl))
+                        && MediaCacheStore.isFullyCached(this, MediaCacheStore.canonicalKey(split.audioUrl));
+            }
+            String url = video.playUrl;
+            if ((url == null || url.isEmpty()) && !video.playUrlCandidates.isEmpty()) {
+                url = video.playUrlCandidates.get(0);
+            }
+            return url != null && !url.isEmpty()
+                    && MediaCacheStore.isFullyCached(this, MediaCacheStore.canonicalKey(url));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
      * Gives up on the loaded snapshot and hands the cold start back to the
      * pump: the snapshot's signed links are stale, so nothing in it can play.
      * <p>
@@ -831,6 +1210,8 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
                 + snapshotSourcedItems);
         StartupTrace.mark("startup: snapshot abandoned after player error");
         snapshotSourcedItems = 0;
+        snapshotAwemeIds.clear();
+        snapshotCachedIds.clear();
         repository.reset();
         playlist.clear();
         playlistIndex = -1;
@@ -855,6 +1236,33 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             // wedged page.
             pump.reloadFeed();
         }
+    }
+
+    /**
+     * Whether this launch takes the WebView-free feed path.
+     * <p>
+     * Native is the default; the WebView pump is opt-in via
+     * {@link #EXTRA_WEBVIEW_FEED}. {@link #EXTRA_NATIVE_FEED} is still honoured
+     * so the commands in {@code docs/native-api-migration.md} and the earlier
+     * measurements keep meaning what they meant — it is consistent with the
+     * default rather than in conflict with it.
+     * <p>
+     * Called twice during {@code onCreate}, from two places that must not
+     * disagree (the warmup flag at the top, the pump setup further down), so it
+     * is a pure function of the intent rather than a field set once.
+     */
+    private boolean nativeFeedResolved() {
+        // Opt-out wins: it is the only way to reach the pump, so an intent
+        // carrying both is asking for the WebView (and the diagnostic that set
+        // both meant the explicit one).
+        if (getIntent().getBooleanExtra(EXTRA_WEBVIEW_FEED, false)) return false;
+        // `--ez tvdy_native_feed false` is the one way to still ask for the SPA
+        // with the migration-era flag, so it is checked rather than assumed
+        // away - but its `true` is indistinguishable from saying nothing.
+        if (getIntent().hasExtra(EXTRA_NATIVE_FEED)) {
+            return getIntent().getBooleanExtra(EXTRA_NATIVE_FEED, true);
+        }
+        return true;
     }
 
     private void startInitialPlayback() {
@@ -908,6 +1316,8 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
     @Override
     protected void onDestroy() {
         repository.removeListener(this);
+        scopedRepository.removeListener(scopedListener);
+        handler.removeCallbacks(prefetchTick);
         cancelStartupTimeout();
         pump.onDestroy();
         stopCookieHandoffServer();
@@ -937,7 +1347,7 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
 
     /** Silently restores menu state from a cookie saved in a prior session. */
     private void runStartupLoginCheck() {
-        new LoginStatusChecker().check(this, (ViewGroup) findViewById(R.id.playerRoot), new LoginStatusChecker.Callback() {
+        new LoginStatusChecker().check(new LoginStatusChecker.Callback() {
             @Override
             public void onResult(boolean loggedIn, String nickname, String avatarUrl) {
                 setLoginState(loggedIn, nickname, avatarUrl);
@@ -1010,6 +1420,8 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
         // Whatever arrives from here on comes from the pump, not the disk
         // snapshot, so the stale-link guard must not fire on it.
         snapshotSourcedItems = 0;
+        snapshotAwemeIds.clear();
+        snapshotCachedIds.clear();
         playlist.clear();
         playlistIndex = -1;
         current = null;
@@ -1128,6 +1540,10 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             return super.dispatchKeyEvent(event);
         }
 
+        if (userListVisible) {
+            return super.dispatchKeyEvent(event);
+        }
+
         // OK/center is overloaded (short press = start/pause, long press =
         // feature menu), so it needs its own down/up tracking instead of the
         // single ACTION_DOWN switch below.
@@ -1201,6 +1617,9 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             if (cookieLoginVisible) {
                 hideCookieLogin();
                 backConsumedSpecially = true;
+            } else if (userListVisible) {
+                closeUserListsAndRestoreFeed();
+                backConsumedSpecially = true;
             } else if (featureMenuVisible) {
                 closeFeatureMenu();
                 backConsumedSpecially = true;
@@ -1209,6 +1628,9 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
                 backConsumedSpecially = true;
             } else if (playbackMode == PlaybackMode.CREATOR) {
                 exitCreatorPlaybackToGrid();
+                backConsumedSpecially = true;
+            } else if (playbackMode == PlaybackMode.LIST) {
+                exitListPlaybackToGrid();
                 backConsumedSpecially = true;
             } else if (controlsVisible) {
                 hideControls();
@@ -1423,6 +1845,12 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             startCookieLogin();
         } else if (id == R.id.featureMenuCreator) {
             openCreatorGrid();
+        } else if (id == R.id.featureMenuLikes) {
+            openUserList(ScopedVideoRepository.Kind.LIKE, "喜欢列表");
+        } else if (id == R.id.featureMenuHistory) {
+            openUserList(ScopedVideoRepository.Kind.HISTORY, "历史观看");
+        } else if (id == R.id.featureMenuCollect) {
+            openUserList(ScopedVideoRepository.Kind.COLLECTION, "收藏列表");
         } else if (id == R.id.featureMenuLogout) {
             logout();
         }
@@ -1436,6 +1864,11 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             featureMenuLogin.setVisibility(View.GONE);
             featureMenuLogout.setVisibility(View.VISIBLE);
             menuItems.add(findViewById(R.id.featureMenuCreator));
+            // These three read the signed-in account's own lists, so they are
+            // only reachable when there is an account (same rule as 退出登录).
+            menuItems.add(findViewById(R.id.featureMenuCollect));
+            menuItems.add(findViewById(R.id.featureMenuLikes));
+            menuItems.add(findViewById(R.id.featureMenuHistory));
             menuItems.add(featureMenuLogout);
         } else {
             featureMenuAccountHeader.setVisibility(View.GONE);
@@ -1445,6 +1878,10 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             menuItems.add(featureMenuLogin);
             menuItems.add(findViewById(R.id.featureMenuCreator));
         }
+        int myListsVisibility = loggedIn ? View.VISIBLE : View.GONE;
+        featureMenuCollect.setVisibility(myListsVisibility);
+        featureMenuLikes.setVisibility(myListsVisibility);
+        featureMenuHistory.setVisibility(myListsVisibility);
         if (menuSelectedIndex >= menuItems.size()) {
             menuSelectedIndex = 0;
         }
@@ -1558,7 +1995,7 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
         handoffStatusText.setTextColor(0xFFFFD54F);
         handoffStatusText.setText("Cookie 已应用，正在向抖音服务器验证登录状态…");
 
-        new LoginStatusChecker().check(this, (ViewGroup) findViewById(R.id.playerRoot), new LoginStatusChecker.Callback() {
+        new LoginStatusChecker().check(new LoginStatusChecker.Callback() {
             @Override
             public void onResult(boolean loggedIn, String nickname, String avatarUrl) {
                 verifyingLogin = false;
@@ -1603,6 +2040,15 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
                     waitingForBuffer = true;
                     pendingAdvance = 1;
                     creatorRepository.kickstartPaging();
+                    updatePlaybackChrome();
+                    return;
+                }
+            } else if (playbackMode == PlaybackMode.LIST) {
+                syncListPlaylistTail();
+                if (playlistIndex + 1 >= playlist.size()) {
+                    waitingForBuffer = true;
+                    pendingAdvance = 1;
+                    scopedRepository.kickstartPaging();
                     updatePlaybackChrome();
                     return;
                 }
@@ -2095,6 +2541,13 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             trimPlaylistHead();
             return;
         }
+        // A list playlist is built only from ScopedVideoRepository — polling
+        // the for-you queue here would splice feed videos into it mid-list.
+        if (playbackMode == PlaybackMode.LIST) {
+            syncListPlaylistTail();
+            trimPlaylistHead();
+            return;
+        }
         while (playlist.size() - (playlistIndex + 1) < PRELOAD_AHEAD) {
             FeedVideo next = pollNextFeedVideo();
             if (next == null) break;
@@ -2103,6 +2556,86 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             SimpleImageLoader.preload(next.coverUrl);
         }
         trimPlaylistHead();
+    }
+
+    /** Delay before prefetching starts, so it never competes with the first frame. */
+    private static final long PREFETCH_DELAY_MS = 4_000;
+    /** Re-arm window while the user is still on the same video. */
+    private static final long PREFETCH_RETRY_MS = 20_000;
+    private final Runnable prefetchTick = this::runPrefetchTick;
+    /** awemeId the in-flight/submitted prefetch is for, so it is not restarted. */
+    private String prefetchTargetId;
+
+    /**
+     * Arranges for the video after {@link #current} to be pulled fully into the
+     * media cache, which is the only thing that makes the <em>next</em> cold
+     * start fast (see {@link MediaPrefetcher}).
+     * <p>
+     * Delayed rather than immediate: the first seconds of a session belong to
+     * the video being watched and to the WebView boot, both of which lose a
+     * bandwidth race against a full-clip download on this box.
+     */
+    private void schedulePrefetchOfNext() {
+        handler.removeCallbacks(prefetchTick);
+        handler.postDelayed(prefetchTick, PREFETCH_DELAY_MS);
+    }
+
+    private void runPrefetchTick() {
+        if (playbackMode != PlaybackMode.FEED || playlist.isEmpty() || current == null) return;
+        // Only while something is actually playing; a paused or buffering
+        // session must not spend the link on a video nobody is watching yet.
+        if (player == null || !player.isPlaying()) {
+            handler.postDelayed(prefetchTick, PREFETCH_RETRY_MS);
+            return;
+        }
+        FeedVideo next = nextPlaylistVideo();
+        if (next == null) {
+            handler.postDelayed(prefetchTick, PREFETCH_RETRY_MS);
+            return;
+        }
+        if (next.awemeId.equals(prefetchTargetId)) return; // already submitted
+        if (isSnapshotMediaCached(next, null)) {
+            prefetchTargetId = next.awemeId;
+            StartupTrace.mark("prefetch: next video already cached " + next.awemeId);
+            return;
+        }
+        prefetchTargetId = next.awemeId;
+        boolean started = MediaPrefetcher.prefetch(this, next, pinned ->
+                handler.post(() -> onPrefetchDone(next, pinned)));
+        if (!started) {
+            // Busy with a previous target; try again shortly.
+            prefetchTargetId = null;
+            handler.postDelayed(prefetchTick, PREFETCH_RETRY_MS);
+        }
+    }
+
+    /**
+     * The video the user will most likely see next: the next entry in the
+     * playlist, or the queue head while the playlist is still short.
+     * Read-only - it must not drain the repository.
+     */
+    @Nullable
+    private FeedVideo nextPlaylistVideo() {
+        if (playlistIndex + 1 < playlist.size()) return playlist.get(playlistIndex + 1);
+        return null;
+    }
+
+    /**
+     * Writes a new snapshot whose first item is the video just cached, so the
+     * next launch starts with bytes on disk instead of a day-old signature.
+     */
+    private void onPrefetchDone(FeedVideo next, @Nullable MediaPrefetcher.Pinned pinned) {
+        if (pinned == null) {
+            Log.d(TAG, "prefetch produced nothing for " + next.awemeId);
+            return;
+        }
+        if (pinned.video == null || pinned.video.awemeId == null) return;
+        // The pinned video's snapshot JSON was built on the prefetch thread, so
+        // this write does no serialisation on the main thread.
+        FeedSnapshotStore.writePrebuilt(this, pinned.video, pinned.snapshotJson(),
+                playlist, pinned.toPin(pinned.video.awemeId));
+        StartupTrace.mark("snapshot: pinned " + pinned.video.awemeId
+                + " as the next cold start's first item");
     }
 
     private void trimPlaylistHead() {
@@ -2156,6 +2689,7 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
         if (playlistIndex < 0 || playlistIndex >= playlist.size()) return;
         FeedVideo video = playlist.get(playlistIndex);
         current = video;
+        schedulePrefetchOfNext();
         applyPageVisuals(pageA, video);
         applySharedUi(video);
     }
@@ -2306,6 +2840,10 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             onCreatorBufferChanged();
             return;
         }
+        if (playbackMode == PlaybackMode.LIST) {
+            onListBufferChanged();
+            return;
+        }
         if (size <= 0 || !waitingForBuffer) return;
 
         cancelStartupTimeout();
@@ -2351,6 +2889,254 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
             refillPlaylist();
         }
         adjustPreloadForPause();
+    }
+
+    /**
+     * Tears the player down to a clean "no playlist yet" state so a grid
+     * selection can build a brand-new playlist. Shared by creator and the
+     * account-list playback paths — only the {@link PlaybackMode} and the
+     * source list differ between them.
+     */
+    private void resetPlaybackForGridSelection() {
+        waitingForBuffer = false;
+        pendingAdvance = 0;
+        pendingCoverDismiss = false;
+        handler.removeCallbacks(coverDismissFallbackRunnable);
+
+        playlist.clear();
+        slideAnimating = false;
+        pageA.clearSnapshot();
+        pageB.clearSnapshot();
+        pageA.detachPlayer();
+        player.stop();
+        player.clearMediaItems();
+        pageA.attachPlayer(player);
+        pageB.detachPlayer();
+        pageA.root.setTranslationY(0);
+        playerPage = pageA;
+        playerView = pageA.playerView;
+        coverImage = pageA.coverImage;
+        backdropImage = pageA.backdropImage;
+        showActivePage();
+        slideHost.post(() -> pageB.stageForSlide(slideHost.getHeight()));
+    }
+
+    // ---- account-scoped lists (喜欢 / 历史观看 / 收藏) ------------------------
+
+    /**
+     * Wires the overlay behind the long-press menu's three list entries. It
+     * reuses {@link CreatorGridAdapter} for the video grid, so D-pad focus and
+     * click handling behave exactly like 查看博主作品.
+     */
+    private void setupUserLists() {
+        userListOverlay = findViewById(R.id.userListOverlay);
+        userListTitle = findViewById(R.id.userListTitle);
+        userListCount = findViewById(R.id.userListCount);
+        userListContent = findViewById(R.id.userListContent);
+        userListLoadingPanel = findViewById(R.id.userListLoadingPanel);
+        userListLoading = findViewById(R.id.userListLoading);
+        userListRecycler = findViewById(R.id.userListRecycler);
+
+        userListAdapter = new CreatorGridAdapter();
+        userListAdapter.setOnVideoSelectedListener(this::startListPlayback);
+        userListRecycler.setLayoutManager(new GridLayoutManager(this, CREATOR_GRID_COLUMNS));
+        userListRecycler.setAdapter(userListAdapter);
+        userListRecycler.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrolled(@NonNull RecyclerView recyclerView, int dx, int dy) {
+                if (!userListVisible) return;
+                maybeLoadMoreUserList(recyclerView);
+            }
+        });
+        userListAdapter.setOnBindNearEndListener(position -> {
+            if (!userListVisible) return;
+            int total = userListAdapter.getItemCount();
+            if (total > 0 && position >= total - CREATOR_GRID_COLUMNS * 2) {
+                scopedRepository.kickstartPaging();
+            }
+        });
+    }
+
+    private void maybeLoadMoreUserList(RecyclerView recyclerView) {
+        GridLayoutManager layoutManager = (GridLayoutManager) recyclerView.getLayoutManager();
+        if (layoutManager == null || userListAdapter == null) return;
+        int total = userListAdapter.getItemCount();
+        if (total <= 0) return;
+        if (layoutManager.findLastVisibleItemPosition() >= total - CREATOR_GRID_COLUMNS * 2) {
+            scopedRepository.kickstartPaging();
+        }
+    }
+
+    /**
+     * Opens one of the three account lists as a flat video grid. 收藏 is flat
+     * here too: the pump assembles it from its 视频 tab and its 素材 folders,
+     * which both hold collected videos.
+     */
+    private void openUserList(ScopedVideoRepository.Kind kind, String title) {
+        if (userListVisible && scopedRepository.getKind() == kind) return;
+
+        saveFeedAnchor();
+        if (player != null) {
+            player.pause();
+        }
+
+        userListAwaitingPumpData = true;
+        userListAdapter.setVideos(Collections.emptyList());
+        userListTitle.setText(title);
+
+        userListVisible = true;
+        userListOverlay.setVisibility(View.VISIBLE);
+        updateUserListUi();
+
+        pump.loadUserList(kind, title);
+    }
+
+    /** Closes the list overlay, without leaving playback. */
+    private void closeUserList() {
+        userListVisible = false;
+        userListAwaitingPumpData = false;
+        userListOverlay.setVisibility(View.GONE);
+        userListAdapter.setVideos(Collections.emptyList());
+    }
+
+    /**
+     * Leaves the whole list feature and returns to the feed: closes the
+     * overlay, drops the scoped session and hands the pump back.
+     */
+    private void closeUserListsAndRestoreFeed() {
+        closeUserList();
+        scopedRepository.reset();
+        pump.restoreFeedPump();
+        restoreFeedToAnchor();
+    }
+
+    private void updateUserListUi() {
+        List<FeedVideo> videos = scopedRepository.snapshot();
+        userListAdapter.setVideos(videos);
+        userListCount.setText(videos.size() + " 个视频");
+        setUserListLoading(userListAwaitingPumpData && videos.isEmpty());
+    }
+
+    private void setUserListLoading(boolean loading) {
+        userListLoadingPanel.setVisibility(loading ? View.VISIBLE : View.GONE);
+        if (userListContent != null) {
+            userListContent.setVisibility(loading ? View.GONE : View.VISIBLE);
+        }
+        userListRecycler.setVisibility(loading ? View.INVISIBLE : View.VISIBLE);
+        if (loading) {
+            userListLoadingPanel.bringToFront();
+            if (!userListLoading.isAnimating()) {
+                userListLoading.playAnimation();
+            }
+        } else {
+            userListLoading.pauseAnimation();
+        }
+    }
+
+    /** Focuses the first cell of the list grid. */
+    private void focusUserListGrid() {
+        RecyclerView grid = userListRecycler;
+        grid.post(() -> {
+            if (grid.getChildCount() > 0) {
+                grid.getChildAt(0).requestFocus();
+            } else {
+                grid.requestFocus();
+            }
+        });
+    }
+
+    private void onUserListVideosChanged(int size) {
+        if (userListVisible && userListAwaitingPumpData && size > 0) {
+            userListAwaitingPumpData = false;
+        }
+        if (userListVisible) {
+            boolean wasEmpty = userListRecycler.getVisibility() != View.VISIBLE
+                    || userListAdapter.getItemCount() == 0;
+            updateUserListUi();
+            if (size > 0 && wasEmpty) {
+                focusUserListGrid();
+            }
+        }
+        if (playbackMode == PlaybackMode.LIST && waitingForBuffer) {
+            onListBufferChanged();
+        }
+    }
+
+    private void startListPlayback(int index) {
+        List<FeedVideo> videos = scopedRepository.snapshot();
+        if (index < 0 || index >= videos.size()) return;
+
+        closeUserList();
+        playbackMode = PlaybackMode.LIST;
+        resetPlaybackForGridSelection();
+
+        playlist.addAll(videos);
+        playlistIndex = index;
+
+        for (FeedVideo video : playlist) {
+            enqueueVideo(video);
+            SimpleImageLoader.preload(video.coverUrl);
+        }
+
+        player.prepare();
+        player.seekTo(playlistIndex, 0);
+        applyCurrentUi();
+        player.setPlayWhenReady(true);
+        player.play();
+        adjustPreloadForPlay();
+        scheduleCoverDismissFallback();
+        updatePlaybackChrome();
+        refillPlaylist();
+    }
+
+    /** Back from list playback returns to the grid the video was picked from. */
+    private void exitListPlaybackToGrid() {
+        if (player != null) {
+            player.pause();
+        }
+        userListVisible = true;
+        userListOverlay.setVisibility(View.VISIBLE);
+        updateUserListUi();
+        RecyclerView grid = userListRecycler;
+        int focusIndex = current != null ? scopedRepository.indexOf(current.awemeId) : 0;
+        if (focusIndex < 0) focusIndex = 0;
+        final int focusPos = focusIndex;
+        grid.post(() -> {
+            grid.scrollToPosition(focusPos);
+            grid.post(() -> {
+                View child = grid.getLayoutManager() != null
+                        ? grid.getLayoutManager().findViewByPosition(focusPos) : null;
+                if (child != null) {
+                    child.requestFocus();
+                } else if (grid.getChildCount() > 0) {
+                    grid.getChildAt(0).requestFocus();
+                }
+            });
+        });
+    }
+
+    private void onListBufferChanged() {
+        if (!waitingForBuffer) return;
+        syncListPlaylistTail();
+        if (playlistIndex + 1 < playlist.size()) {
+            waitingForBuffer = false;
+            pendingAdvance = 0;
+            playNext();
+        }
+    }
+
+    /** Appends newly-paged list items to the live playlist, like {@link #syncCreatorPlaylistTail}. */
+    private void syncListPlaylistTail() {
+        for (FeedVideo video : scopedRepository.snapshot()) {
+            if (!playlistContains(video.awemeId)) {
+                playlist.add(video);
+                enqueueVideo(video);
+                SimpleImageLoader.preload(video.coverUrl);
+            }
+        }
+        if (playlist.size() - (playlistIndex + 1) < PRELOAD_AHEAD && scopedRepository.hasMore()) {
+            scopedRepository.kickstartPaging();
+        }
     }
 
     private void setupCreatorGrid() {
@@ -2529,7 +3315,12 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
      * already watched on phone/web so they never reach ExoPlayer.
      */
     private void purgeWatchedFromUpcomingPlaylist() {
-        if (playbackMode == PlaybackMode.CREATOR || player == null) return;
+        // CREATOR/LIST playlists are explicit, user-chosen lists: dropping
+        // items the watched store happens to know about would silently delete
+        // entries the user asked to browse.
+        if (playbackMode == PlaybackMode.CREATOR
+                || playbackMode == PlaybackMode.LIST
+                || player == null) return;
         WatchedAwemeStore store = WatchedAwemeStore.getInstance();
         int removed = 0;
         for (int i = playlist.size() - 1; i > playlistIndex; i--) {
@@ -2581,27 +3372,7 @@ public class PlayerActivity extends Activity implements FeedRepository.Listener 
         creatorGridVisible = false;
         creatorGridOverlay.setVisibility(View.GONE);
         playbackMode = PlaybackMode.CREATOR;
-        waitingForBuffer = false;
-        pendingAdvance = 0;
-        pendingCoverDismiss = false;
-        handler.removeCallbacks(coverDismissFallbackRunnable);
-
-        playlist.clear();
-        slideAnimating = false;
-        pageA.clearSnapshot();
-        pageB.clearSnapshot();
-        pageA.detachPlayer();
-        player.stop();
-        player.clearMediaItems();
-        pageA.attachPlayer(player);
-        pageB.detachPlayer();
-        pageA.root.setTranslationY(0);
-        playerPage = pageA;
-        playerView = pageA.playerView;
-        coverImage = pageA.coverImage;
-        backdropImage = pageA.backdropImage;
-        showActivePage();
-        slideHost.post(() -> pageB.stageForSlide(slideHost.getHeight()));
+        resetPlaybackForGridSelection();
 
         playlist.addAll(videos);
         playlistIndex = index;

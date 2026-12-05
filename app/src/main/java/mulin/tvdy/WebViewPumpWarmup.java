@@ -28,6 +28,23 @@ public final class WebViewPumpWarmup {
 
     private static boolean warmed = false;
 
+    /**
+     * Set by {@code PlayerActivity} when the pump is running without a WebView,
+     * which makes this warmup pure waste — it would construct the very engine
+     * the native transport exists to avoid, and hold it alive for the life of
+     * the process.
+     * <p>
+     * Checked inside the posted runnable rather than here, because the flag is
+     * not known yet: this class is called from {@code Application.onCreate},
+     * which runs before the launch {@code Intent} can be read. Measured on the
+     * TV, the runnable in fact executes after {@code PlayerActivity.onCreate}
+     * (warmup done at +3179ms, activity created at +1657ms) because the main
+     * thread is busy building the activity first — but that ordering is an
+     * observation, not a guarantee, and if it ever went the other way the cost
+     * would be the wasted warmup, not a wrong result.
+     */
+    public static volatile boolean disabled = false;
+
     /** Held so the warmed renderer stays alive; never shown, never navigated. */
     private static WebView probeRef;
 
@@ -40,6 +57,10 @@ public final class WebViewPumpWarmup {
         Context app = context.getApplicationContext();
         CookieManager.getInstance().setAcceptCookie(true);
         new Handler(Looper.getMainLooper()).post(() -> {
+            if (disabled) {
+                Log.d(TAG, "warmup skipped: pump has no WebView");
+                return;
+            }
             long startedAt = SystemClock.uptimeMillis();
             try {
                 WebView probe = new WebView(app);

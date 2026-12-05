@@ -68,17 +68,22 @@ import java.util.List;
 
 import mulin.tvdy.DeviceUtils;
 
+import mulin.tvdy.data.FeedApi;
+
 import mulin.tvdy.DouyinConstants;
 
 import mulin.tvdy.StartupTrace;
 
 import mulin.tvdy.data.CreatorVideoRepository;
+import mulin.tvdy.data.FeedFolder;
 
 import mulin.tvdy.data.FeedRepository;
 
 import mulin.tvdy.data.FeedVideo;
 
 import mulin.tvdy.data.PageRequester;
+
+import mulin.tvdy.data.ScopedVideoRepository;
 
 import mulin.tvdy.data.WatchedAwemeStore;
 
@@ -232,6 +237,45 @@ public final class FeedPumpController implements PageRequester {
     public static boolean skipHookInjection = false;
 
     /**
+     * Run the pump without a WebView: every request it would have made through
+     * the loaded page's own signed XHR is made by {@link FeedApi} instead, and
+     * the response is handed to the same {@link #handleFeedData} the page's
+     * capture used to go through.
+     * <p>
+     * <b>Why this is a mode on the pump and not a second feed source.</b>
+     * {@code handleFeedData} routes on the URL and parses the body, and nothing
+     * else in it knows or cares where the bytes came from — the WebView was only
+     * ever the transport for douyin's own signed requests. So the migration is a
+     * transport swap behind one seam, not a rewrite of the feed pipeline: the
+     * dedup, the watched filter, the snapshot persistence and the cursor bookkeeping
+     * all stay exactly where they were, and every endpoint the pump already
+     * understood (for-you, creator posts, 喜欢/历史/收藏, 素材 folders) becomes
+     * native the moment its URL can be built without the page. That is why a
+     * separate {@code PageRequester} for the feed was the wrong shape — it would
+     * have been a second router for one of the endpoints, drifting from this one.
+     * <p>
+     * <b>What is still WebView-only, and therefore broken in this mode:</b>
+     * anything that reads the <em>page</em> rather than an endpoint — the login
+     * probe and {@code SCRAPE_EMBEDDED_FEED} — plus the boot machinery
+     * (kickstart ladder, hook ticker, 精选 fallback, page-fetch timeouts) which
+     * exists only to coax the SPA into making its first request. None of it is
+     * started here. The account lists fetch natively but their cursors still
+     * come from {@code FeedPaginationState}, which is fed by the same captures,
+     * so they work; see {@code docs/native-api-migration.md} for what is left.
+     * <p>
+     * <b>This is the default since 2026-10-31.</b> {@code PlayerActivity} sets
+     * it from its own launch resolution, which yields {@code true} unless
+     * {@code --ez tvdy_webview_feed true} opted back into the SPA. The field
+     * itself stays {@code false} as a declared value only so a path that never
+     * reaches {@code PlayerActivity} (a test, a future entry point) keeps the
+     * conservative WebView behaviour rather than silently going native.
+     * <p>
+     * Static for the same reason as {@link #skipHookInjection}: the mode has to
+     * be known during {@code onCreate}, before there is anywhere else to keep it.
+     */
+    public static boolean nativeTransport = false;
+
+    /**
      * Diagnostic override for {@link #JINGXUAN_FALLBACK_MS}: {@code 0} keeps the
      * constant, a positive value changes the window, and a negative value
      * disables the fallback so the first page load is never interrupted. Set
@@ -259,7 +303,39 @@ public final class FeedPumpController implements PageRequester {
 
     private final CreatorVideoRepository creatorRepository = CreatorVideoRepository.getInstance();
 
+    private final ScopedVideoRepository scopedRepository = ScopedVideoRepository.getInstance();
+
     private boolean creatorMode = false;
+
+    /**
+     * True while the pump is fetching one of the account-scoped browsable lists
+     * (喜欢 / 历史观看 / 收藏) rather than the for-you feed or a creator's posts.
+     * See {@link ScopedVideoRepository} for why these never touch the
+     * {@code FeedRepository} queue.
+     */
+    private boolean listMode = false;
+
+    /** Cursor for the currently-loading list layer. */
+    private long listCursor = 0;
+
+    private int listPagesFetched = 0;
+
+    private int listFetchFailures = 0;
+
+    /**
+     * 收藏 is browsed as one flat video grid assembled from two sources: the
+     * 视频 tab (flat), then each 素材 folder. These track the folder pass.
+     * {@code materialFolderId} is null during the 视频 tab and set once the
+     * folder pass begins; {@code materialFoldersRequested} records whether the
+     * folder list has been asked for, so an empty result is not re-requested.
+     */
+    private String materialFolderId;
+    private int materialFolderIndex = -1;
+    private boolean materialFoldersRequested = false;
+
+    private static final int MAX_LIST_PAGES = 5;
+
+    private static final int MAX_LIST_FETCH_FAILURES = 6;
 
     /** True only when we fell back to loading {@code /user/{sec_uid}} in the WebView. */
     private boolean creatorNavigatedToProfile = false;
@@ -284,6 +360,80 @@ public final class FeedPumpController implements PageRequester {
     private int apiCallsSeenAtNudge = 0;
 
     private int pageFetchTimeoutExtensions = 0;
+
+    /**
+     * Page size asked of the native feed endpoint. The server largely ignores
+     * it — measured ~5 items per page regardless, see
+     * {@code FeedWalkProbe} — and it is sent only so the request looks like the
+     * page's own. {@code NATIVE_MAX_CONSECUTIVE_FAILURES} is the thing that
+     * actually governs this transport's behaviour under load.
+     */
+    private static final int NATIVE_PAGE_SIZE = 12;
+
+    /**
+     * Non-{@code busy} failures tolerated in a row before the native transport
+     * gives up and says so. Three, for the same reason {@code FeedWalkProbe}
+     * retries: this TV's Wi-Fi reassociates about once a minute, and a dropped
+     * packet is not an answer from the endpoint. A {@code blocked} response is
+     * an answer, but it still takes this many to stop — one 403 can be a
+     * transient edge node, and the cost of continuing is one more request.
+     */
+    private static final int NATIVE_MAX_CONSECUTIVE_FAILURES = 3;
+
+    /** True while a native page request of ours is outstanding. */
+    private boolean nativePageInFlight = false;
+
+    /** How many native pages have been asked for, so the first can seed the cursor. */
+    private int nativePagesRequested = 0;
+
+    /** Consecutive non-{@code busy} native failures; reset by any delivered page. */
+    private int nativeFailures = 0;
+
+    /**
+     * Set once {@link #NATIVE_MAX_CONSECUTIVE_FAILURES} have been reached, and
+     * never cleared: it stops the transport from being restarted by the
+     * repository's next refill. Latching is the point — a run of failures is a
+     * verdict, and re-running it would only spend the link re-proving it.
+     */
+    private boolean nativeGivenUp = false;
+
+    /**
+     * True while the WebView exists only to give the page a context that can
+     * sign, not to carry the for-you feed.
+     * <p>
+     * In {@link #nativeTransport} mode there is no WebView at startup at all —
+     * that is the whole point of the native feed. The account-scoped features
+     * (creator posts, 喜欢/收藏/历史 lists) still need a real page to produce
+     * {@code a_bogus}/{@code X-Bogus}, so one is built on demand the first time
+     * the user opens one of them. In that state the boot ladder that exists to
+     * coax the SPA into fetching the feed must stay off: the native transport
+     * already owns the queue, and a kickstart or a 精选 reload here would spend
+     * the link re-fetching pages we then drop.
+     */
+    private boolean signerOnly = false;
+
+    /**
+     * Runs once the lazily-built signer WebView can actually sign. Set by
+     * {@link #loadCreatorProfile}/{@link #loadUserList} when they had to build
+     * the WebView themselves, and invoked by {@link #pollSignerReady}.
+     */
+    private Runnable pendingSignerAction;
+
+    /** True while a {@link #pollSignerReady} chain is running, so the two page
+     *  callbacks cannot start overlapping chains for the same document. */
+    private boolean signerPollInFlight = false;
+
+    /**
+     * True only while {@link #handleFeedData} is processing a body the native
+     * transport itself fetched.
+     * <p>
+     * The native drop-gate below keys on the URL, and a natively fetched feed
+     * page carries the same {@code /tab/feed/} URL a captured one does — so
+     * without this the gate would discard the native transport's own replies and
+     * the queue would never fill. The body arrives on the main thread inside one
+     * {@code handler.post}, so a plain set/clear around the call is enough.
+     */
+    private boolean handlingNativeBody = false;
 
     private boolean awaitingLiteJsonFeed = false;
 
@@ -319,6 +469,15 @@ public final class FeedPumpController implements PageRequester {
     private static final long HISTORY_PAGE_GAP_MS = 600;
 
     private static final int MAX_HISTORY_FETCH_FAILURES = 8;
+
+    /**
+     * How long to wait for a lazily-built signer WebView to report it can sign:
+     * 20 polls of {@link #SIGNER_READY_POLL_MS} ≈ 10s, past the point a TV SPA
+     * has normally loaded its security bundle. See {@link #pollSignerReady}.
+     */
+    private static final int SIGNER_READY_MAX_ATTEMPTS = 20;
+
+    private static final long SIGNER_READY_POLL_MS = 500;
 
 
 
@@ -398,7 +557,11 @@ public final class FeedPumpController implements PageRequester {
 
         handler.postDelayed(() -> {
 
-            if (!loggedIn || historySyncRequested || webView == null) return;
+            // The native transport needs no page for this endpoint, so the
+            // `webView == null` guard only applies to the script path.
+            if (!loggedIn || historySyncRequested) return;
+
+            if (webView == null && !nativeTransport) return;
 
             syncWatchHistory();
 
@@ -410,6 +573,23 @@ public final class FeedPumpController implements PageRequester {
 
 
 
+    /**
+     * Reports a play back to douyin so its own counters see it.
+     * <p>
+     * <b>Deliberately not attempted in {@link #nativeTransport} mode.</b> This
+     * endpoint ({@code /aweme/v1/web/aweme/stats/}) is behind the signature gate
+     * — measured 403 unsigned even with a real session — and unlike the feed or
+     * history it has no unsigned fallback. Reproducing the signature is the one
+     * thing a page context exists to do, so a native-mode report would either
+     * need the signer WebView built at playback time (a whole SPA boot per
+     * video, far worse than the report is worth) or would fail silently. It is
+     * recorded here as a deliberate omission rather than a silent no-op: local
+     * playback and the local watched-store are unaffected, only douyin's own
+     * view counter misses these plays.
+     * <p>
+     * If a signer WebView happens to be alive (the user is browsing a creator or
+     * a list), the report still goes through it.
+     */
     public void reportPlay(String awemeId, long playMs) {
 
         if (webView == null || awemeId == null || awemeId.isEmpty()) return;
@@ -430,6 +610,16 @@ public final class FeedPumpController implements PageRequester {
 
         creatorRepository.setPageRequester(this::requestCreatorNextPage);
 
+        scopedRepository.setPageRequester(this::requestListNextPage);
+
+        if (nativeTransport) {
+
+            startNativeTransport();
+
+            return;
+
+        }
+
         notifyStatus(television ? "正在加载抖音页面（TV 模式）…" : "正在加载抖音页面…");
 
         createWebView();
@@ -437,6 +627,197 @@ public final class FeedPumpController implements PageRequester {
         if (periodicProbe) {
 
             handler.post(periodicProbeRunnable);
+
+        }
+
+    }
+
+
+
+    /**
+     * The native transport's counterpart to {@link #createWebView()}: no view,
+     * no boot ladder, just the identity and the first page.
+     * <p>
+     * It runs on its own thread because {@code ensureIdentity()} and the page
+     * request both block on the network and this is called from {@code onCreate}.
+     * The requesters were already installed by {@link #start}, so a repository
+     * that runs low while this is in flight joins the outstanding request rather
+     * than racing it — see {@link #nativePageInFlight}.
+     */
+    private void startNativeTransport() {
+
+        notifyStatus("正在加载视频…");
+
+        StartupTrace.mark("native transport: starting (no WebView)");
+
+        new Thread(() -> {
+
+            // A fresh install has no ttwid, and without one every request below
+            // comes back a 0-byte blocked. Two plain requests; no WebView.
+            if (!FeedApi.ensureIdentity()) {
+
+                Log.w(TAG, "native transport: no ttwid");
+
+                StartupTrace.mark("native transport: identity FAILED");
+
+                handler.post(() -> notifyError("无法获取抖音身份，请检查网络"));
+
+                return;
+
+            }
+
+            StartupTrace.mark("native transport: identity ok");
+
+            handler.post(this::requestNativeFeedPage);
+
+        }, "native-transport-boot").start();
+
+    }
+
+
+
+    /**
+     * Asks for the next for-you page natively.
+     * <p>
+     * The {@code refresh_index} comes from {@link #paginationState}, which is
+     * fed by {@link #handleFeedData} from the URL of the page just delivered —
+     * the same bookkeeping the page's own captures used to drive, so the two
+     * transports page identically and a reply from either advances the cursor
+     * for both. The first request is the exception: nothing has been captured
+     * yet, so it uses {@link FeedApi#FIRST_FEED_REFRESH_INDEX} directly.
+     */
+    private void requestNativeFeedPage() {
+
+        if (!nativeTransport || nativeGivenUp || nativePageInFlight) return;
+
+        if (repository.bufferSize() >= PUMP_LOW_WATER_MARK) {
+
+            repository.releasePageRequest();
+
+            return;
+
+        }
+
+        long refreshIndex = nativePagesRequested == 0
+
+                ? FeedApi.FIRST_FEED_REFRESH_INDEX
+
+                : paginationState.getRefreshIndex();
+
+        nativePagesRequested++;
+
+        nativePageInFlight = true;
+
+        Log.d(TAG, "native feed page refresh_index=" + refreshIndex);
+
+        String url = FeedApi.feedPageUrl(refreshIndex, NATIVE_PAGE_SIZE);
+
+        fetchNative(url, false);
+
+    }
+
+
+
+    /**
+     * One native request, routed into the pump's existing capture path.
+     * <p>
+     * The body is logged and parsed on the main thread because
+     * {@link #handleFeedData} touches {@code WebView}-adjacent state and the
+     * repositories, all of which are main-thread objects; only the transfer
+     * itself is off it.
+     */
+    private void fetchNative(String url, boolean post) {
+
+        if (!FeedApi.requestBody(url, post, new FeedApi.BodyCallback() {
+
+            @Override
+
+            public void onBody(String bodyUrl, String body) {
+
+                handler.post(() -> {
+
+                    nativePageInFlight = false;
+
+                    nativeFailures = 0;
+
+                    // Mark this body as ours so the native drop-gate in
+                    // handleFeedData does not mistake it for a page capture —
+                    // they share the /tab/feed/ URL.
+                    handlingNativeBody = true;
+
+                    try {
+
+                        handleFeedData(bodyUrl, body);
+
+                    } finally {
+
+                        handlingNativeBody = false;
+
+                    }
+
+                });
+
+            }
+
+            @Override
+
+            public void onFailed(String reason, boolean blocked) {
+
+                handler.post(() -> {
+
+                    nativePageInFlight = false;
+
+                    Log.w(TAG, "native fetch failed blocked=" + blocked
+
+                            + " reason=" + reason + " url=" + url);
+
+                    // A `busy` client never made the request, so it is not a
+                    // fact about the endpoint: no status message, no strike
+                    // against the run, just back to the repository to retry.
+                    if (FeedApi.REASON_BUSY.equals(reason)) {
+
+                        repository.releasePageRequest();
+
+                        return;
+
+                    }
+
+                    if (++nativeFailures < NATIVE_MAX_CONSECUTIVE_FAILURES) {
+
+                        notifyError(blocked ? "抖音拒绝了请求，正在重试…" : "网络请求失败，正在重试…");
+
+                        repository.releasePageRequest();
+
+                        return;
+
+                    }
+
+                    // Out of patience. Stop asking rather than letting the
+                    // repository's next refill start the same run again — a
+                    // `blocked` endpoint does not unblock by being asked more.
+                    nativeGivenUp = true;
+
+                    StartupTrace.mark("native transport: gave up after "
+
+                            + nativeFailures + " failures blocked=" + blocked
+
+                            + " reason=" + reason);
+
+                    notifyError(blocked ? "抖音拒绝了请求，请稍后再试" : "网络不可用，请检查网络");
+
+                    repository.releasePageRequest();
+
+                });
+
+            }
+
+        })) {
+
+            // Busy at dispatch time, so no callback will arrive to clear it.
+
+            nativePageInFlight = false;
+
+            repository.releasePageRequest();
 
         }
 
@@ -474,6 +855,8 @@ public final class FeedPumpController implements PageRequester {
 
         handler.removeCallbacksAndMessages(null);
 
+        pendingSignerAction = null;
+
         if (webView != null) {
 
             container.removeView(webView);
@@ -495,6 +878,25 @@ public final class FeedPumpController implements PageRequester {
         if (creatorMode) {
 
             requestCreatorNextPage();
+
+            return;
+
+        }
+
+        if (listMode) {
+
+            requestListNextPage();
+
+            return;
+
+        }
+
+        // The two transports diverge only here and in start(): the for-you
+        // feed's cursor, dedup and snapshot all live downstream of
+        // handleFeedData, which neither of them can tell apart.
+        if (nativeTransport) {
+
+            requestNativeFeedPage();
 
             return;
 
@@ -530,7 +932,7 @@ public final class FeedPumpController implements PageRequester {
 
         if (skipHookInjection) return;
 
-        if (webView == null || pageFetchInFlight || creatorMode) return;
+        if (webView == null || pageFetchInFlight || creatorMode || listMode) return;
 
         if (awaitingLiteJsonFeed) {
 
@@ -666,6 +1068,26 @@ public final class FeedPumpController implements PageRequester {
 
     public void reloadFeed() {
 
+        // Native mode reloads by re-requesting the feed, not by reloading a page
+        // it never built. A signer-only page must not be reloaded into feed duty.
+        if (nativeTransport) {
+
+            resetPumpSession();
+
+            notifyStatus("正在重新加载…");
+
+            nativeGivenUp = false;
+
+            nativeFailures = 0;
+
+            nativePagesRequested = 0;
+
+            requestNativeFeedPage();
+
+            return;
+
+        }
+
         if (webView == null) return;
 
         resetPumpSession();
@@ -702,6 +1124,27 @@ public final class FeedPumpController implements PageRequester {
 
         notifyStatus("正在重新初始化…");
 
+        // Native mode restarts the feed by asking for a fresh native page; it has
+        // no page to rebuild. A signer WebView, if one had been built for a
+        // browse, is torn down above and will be rebuilt on demand.
+        if (nativeTransport) {
+
+            signerOnly = false;
+
+            pendingSignerAction = null;
+
+            nativeGivenUp = false;
+
+            nativeFailures = 0;
+
+            nativePagesRequested = 0;
+
+            requestNativeFeedPage();
+
+            return;
+
+        }
+
         createWebView();
 
     }
@@ -725,6 +1168,24 @@ public final class FeedPumpController implements PageRequester {
         feedApiSeen = false;
 
         notifyStatus("登录成功，正在刷新推荐…");
+
+        // The native transport carries the feed in this mode; a login just means
+        // the next native page is requested with the session cookie attached.
+        // Building or reloading a page here would be the old pump's way of doing
+        // the same thing, and would re-enter the SPA the native mode avoids.
+        if (nativeTransport) {
+
+            nativeGivenUp = false;
+
+            nativeFailures = 0;
+
+            nativePagesRequested = 0;
+
+            requestNativeFeedPage();
+
+            return;
+
+        }
 
         if (webView != null) {
 
@@ -790,7 +1251,69 @@ public final class FeedPumpController implements PageRequester {
 
     private void fetchNextHistoryPage() {
 
-        if (!historySyncRequested || webView == null) return;
+        if (!historySyncRequested) return;
+
+        // Native mode has no WebView to sign a page fetch, but this endpoint
+        // does not need one: it answers an unsigned request in a real session
+        // (measured 200 items=20, see docs/webview-removal-plan.md). It is the
+        // one piece of the watched-store sync that survives without a page, so
+        // it must not be gated on `webView != null` like the script path below.
+        if (nativeTransport) {
+
+            if (historyPagesFetched >= MAX_HISTORY_PAGES) {
+
+                historySyncRequested = false;
+
+                return;
+
+            }
+
+            Log.d(TAG, "fetching watch history page natively cursor=" + historyCursor);
+
+            historyFetchInFlight = true;
+
+            String url = FeedApi.historyUrl(historyCursor);
+
+            if (!FeedApi.requestBody(url, false, new FeedApi.BodyCallback() {
+
+                @Override
+
+                public void onBody(String bodyUrl, String body) {
+
+                    handler.post(() -> {
+
+                        historyFetchInFlight = false;
+
+                        handleHistoryData(bodyUrl, body);
+
+                    });
+
+                }
+
+                @Override
+
+                public void onFailed(String reason, boolean blocked) {
+
+                    handler.post(() -> onNativeHistoryFailed(reason, blocked));
+
+                }
+
+            })) {
+
+                // Busy at dispatch: the shared client is in flight for the feed.
+                // Back off and retry rather than counting it as the endpoint
+                // failing — same rule the native feed transport follows.
+                historyFetchInFlight = false;
+
+                handler.postDelayed(this::fetchNextHistoryPage, HISTORY_PAGE_GAP_MS);
+
+            }
+
+            return;
+
+        }
+
+        if (webView == null) return;
 
         if (historyPagesFetched >= MAX_HISTORY_PAGES) {
 
@@ -808,7 +1331,186 @@ public final class FeedPumpController implements PageRequester {
 
     }
 
+    /**
+     * A native history page failed. Mirrors the WebView bridge's
+     * {@code onHistoryFetchFailed}: a {@code blocked} answer is the endpoint
+     * refusing, which asking again will not change, so it consumes the retry
+     * budget; a network failure is this TV's Wi-Fi reassociating and is worth
+     * another try.
+     */
+    private void onNativeHistoryFailed(String reason, boolean blocked) {
 
+        historyFetchInFlight = false;
+
+        if (!loggedIn || !historySyncRequested) return;
+
+        historyFetchFailures++;
+
+        Log.w(TAG, "native history fetch failed blocked=" + blocked + " reason=" + reason
+
+                + " (" + historyFetchFailures + "/" + MAX_HISTORY_FETCH_FAILURES + ")");
+
+        if (historyFetchFailures >= MAX_HISTORY_FETCH_FAILURES) {
+
+            historySyncRequested = false;
+
+            Log.w(TAG, "native history sync gave up after repeated failures");
+
+            return;
+
+        }
+
+        handler.postDelayed(this::fetchNextHistoryPage, 1_500);
+
+    }
+
+
+
+    /**
+     * Builds the page context the account-scoped features need to sign, on
+     * demand, without disturbing the native feed.
+     * <p>
+     * In native mode {@link #start} never builds a WebView, so the first call to
+     * {@link #loadCreatorProfile} or {@link #loadUserList} finds
+     * {@code webView == null} and would otherwise return silently — which is
+     * exactly the regression this restores. The view is built here instead and
+     * the boot ladder is put in {@link #signerOnly} mode: it installs the signer
+     * helpers and polls for readiness, and does nothing else, so the SPA it
+     * loads cannot start feeding the queue the native transport owns.
+     * <p>
+     * {@code onReady} runs once signing is actually possible (or after a timeout,
+     * so a captcha interstitial fails loudly instead of hanging).
+     */
+    private void ensureSignerWebView(Runnable onReady) {
+
+        if (webView != null) {
+
+            // A pump WebView already exists (WebView transport, or a signer view
+            // from an earlier browse) and is already signing-capable.
+            onReady.run();
+
+            return;
+
+        }
+
+        signerOnly = true;
+
+        pendingSignerAction = onReady;
+
+        notifyStatus("正在准备账号功能…");
+
+        StartupTrace.mark("signer WebView: building on demand");
+
+        createWebView();
+
+    }
+
+    /**
+     * Injects the signer helpers into the current document and polls until the
+     * page reports it can sign.
+     * <p>
+     * {@link #injectHooks} still runs: the account-scoped fetch scripts sign
+     * with {@code byted_acrawler}, but they also overlay {@code webid}/{@code uifid}
+     * from {@code window.__tvdyEnvUrl}, which only the installed hooks populate
+     * by watching the page's own requests. Skipping the hooks would leave those
+     * params off a signed request — the signature is the real gate, but there is
+     * no reason to also drop the identity params the working WebView path sends.
+     * What is suppressed in this mode is the <em>boot ladder</em> (kickstart,
+     * hook ticker, 精选 reload), not the hooks themselves.
+     */
+    private void injectSignerHelpers() {
+
+        if (webView == null) return;
+
+        injectHooks();
+
+        if (signerPollInFlight) return;
+
+        signerPollInFlight = true;
+
+        pollSignerReady(0);
+
+    }
+
+    /**
+     * Waits for {@code tvdyCanSign()} to become true, then runs the action the
+     * browse parked in {@link #pendingSignerAction}.
+     * <p>
+     * The signer arrives with the SPA's security bundle, seconds after the
+     * document finishes, and a captcha interstitial can keep it away entirely —
+     * so this polls on a budget rather than assuming readiness at
+     * {@code onPageFinished}. On timeout it gives up with a status message
+     * instead of leaving the overlay spinning forever.
+     */
+    private void pollSignerReady(int attempt) {
+
+        if (webView == null || !signerOnly || pendingSignerAction == null) {
+
+            signerPollInFlight = false;
+
+            return;
+
+        }
+
+        if (attempt >= SIGNER_READY_MAX_ATTEMPTS) {
+
+            Log.w(TAG, "signer WebView: gave up waiting for signer");
+
+            notifyError("账号功能暂不可用，请稍后重试");
+
+            Runnable parked = pendingSignerAction;
+
+            pendingSignerAction = null;
+
+            signerPollInFlight = false;
+
+            // Still run it: the fetch script has its own sign check and will
+            // report its failure through the normal path.
+            parked.run();
+
+            return;
+
+        }
+
+        webView.evaluateJavascript(FeedHookScripts.SIGN_HELPERS + FeedHookScripts.URL_HELPERS
+
+                + "(function(){try{return (typeof tvdyCanSign==='function'"
+
+                + "&&tvdyCanSign())?'1':'0';}catch(e){return '0';}})();",
+
+                value -> {
+
+                    if (webView == null || !signerOnly || pendingSignerAction == null) {
+
+                        signerPollInFlight = false;
+
+                        return;
+
+                    }
+
+                    if (value != null && value.contains("1")) {
+
+                        StartupTrace.mark("signer WebView: ready at attempt " + attempt);
+
+                        Runnable ready = pendingSignerAction;
+
+                        pendingSignerAction = null;
+
+                        signerPollInFlight = false;
+
+                        ready.run();
+
+                    } else {
+
+                        handler.postDelayed(() -> pollSignerReady(attempt + 1),
+
+                                SIGNER_READY_POLL_MS);
+
+                    }
+
+                });
+
+    }
 
     @SuppressWarnings("SetJavaScriptEnabled")
 
@@ -930,7 +1632,9 @@ public final class FeedPumpController implements PageRequester {
 
             public void onProgressChanged(WebView view, int newProgress) {
 
-                if (newProgress >= 50) {
+                // markPageInteractive arms the feed kickstart ladder; a
+                // signer-only page is not feeding anyone, so it must not.
+                if (newProgress >= 50 && !signerOnly) {
 
                     markPageInteractive("页面加载 " + newProgress + "%，等待视频…");
 
@@ -975,6 +1679,17 @@ public final class FeedPumpController implements PageRequester {
                 // New document: its window (and therefore its hook flags) reset.
                 hooksInjectedForDocument = false;
 
+                if (signerOnly) {
+                    // The page is here to sign, not to feed: install the signer
+                    // helpers and stop. No hook ticker, no kickstart ladder, no
+                    // 精选 reload — those exist to make the SPA fetch the feed,
+                    // which the native transport is already doing.
+                    // A new document invalidates any poll chain from the last one.
+                    signerPollInFlight = false;
+                    injectSignerHelpers();
+                    return;
+                }
+
                 injectHooks();
 
                 startHookTicker();
@@ -994,6 +1709,14 @@ public final class FeedPumpController implements PageRequester {
                 StartupTrace.mark("pump onPageFinished");
 
                 documentLoadedAtMs = SystemClock.uptimeMillis();
+
+                if (signerOnly) {
+                    // Document is up, but the signer is not necessarily ready —
+                    // it lands with the SPA's security bundle, seconds later.
+                    // injectSignerHelpers() starts the poll that waits for it.
+                    injectSignerHelpers();
+                    return;
+                }
 
                 injectHooks();
 
@@ -1160,7 +1883,15 @@ public final class FeedPumpController implements PageRequester {
 
         webView.loadUrl(DouyinConstants.pumpStartUrl(loggedIn));
 
-        scheduleJingxuanFallback();
+        // The 精选 fallback reloads the page when it issues no API call — a
+        // remedy for the SPA failing to feed itself. A signer-only page is not
+        // supposed to feed anyone, so arming it would reload the page out from
+        // under the signer we are waiting for.
+        if (!signerOnly) {
+
+            scheduleJingxuanFallback();
+
+        }
 
     }
 
@@ -1237,6 +1968,14 @@ public final class FeedPumpController implements PageRequester {
         if (creatorMode) {
 
             handleCreatorPageFetchTimeout();
+
+            return;
+
+        }
+
+        if (listMode) {
+
+            handleListPageFetchTimeout();
 
             return;
 
@@ -1345,6 +2084,40 @@ public final class FeedPumpController implements PageRequester {
             Log.w(TAG, "creator post fetch timed out");
 
         }
+
+    }
+
+    private void handleListPageFetchTimeout() {
+
+        pageFetchInFlight = false;
+
+        scopedRepository.releasePageRequest();
+
+        // Enough already buffered to keep browsing — do not hammer the pump.
+        if (scopedRepository.size() >= 8) {
+
+            pageFetchRetryCount = 0;
+
+            return;
+
+        }
+
+        if (pageFetchRetryCount < MAX_PAGE_FETCH_RETRIES) {
+
+            pageFetchRetryCount++;
+
+            Log.w(TAG, "list fetch timeout, retry " + pageFetchRetryCount
+                    + "/" + MAX_PAGE_FETCH_RETRIES);
+
+            handler.postDelayed(this::requestListNextPage, PAGE_FETCH_RETRY_DELAY_MS);
+
+            return;
+
+        }
+
+        pageFetchRetryCount = 0;
+
+        Log.w(TAG, "list fetch timed out");
 
     }
 
@@ -1905,6 +2678,17 @@ public final class FeedPumpController implements PageRequester {
 
                 historyFetchInFlight = false;
 
+                // The long-press 历史观看 browse reuses this same script and
+                // bridge method; a failure there must not consume the capped
+                // background-sync retries or restart the sync cursor.
+                if (listMode && scopedRepository.getKind() == ScopedVideoRepository.Kind.HISTORY) {
+
+                    handleListFetchFailed(reason);
+
+                    return;
+
+                }
+
                 historyFetchFailures++;
 
                 Log.w(TAG, "history fetch failed: " + reason
@@ -1962,6 +2746,32 @@ public final class FeedPumpController implements PageRequester {
 
         }
 
+        /** Likes / history / collection-items body. */
+        @JavascriptInterface
+
+        public void onUserListData(final String url, final String json) {
+
+            handler.post(() -> handleUserListData(url, json));
+
+        }
+
+        /** Collections first level: the folder list. */
+        @JavascriptInterface
+
+        public void onCollectFoldersData(final String url, final String json) {
+
+            handler.post(() -> handleCollectFoldersData(url, json));
+
+        }
+
+        @JavascriptInterface
+
+        public void onListFetchFailed(final String reason) {
+
+            handler.post(() -> handleListFetchFailed(reason));
+
+        }
+
     }
 
 
@@ -1981,6 +2791,303 @@ public final class FeedPumpController implements PageRequester {
             Log.w(TAG, "history data parse failed", e);
 
         }
+
+    }
+
+    /**
+     * Handles a likes / history / collection-items body while browsing a list.
+     * History is the one overlap with the feed's own machinery: its sync sets
+     * the per-account watched store, so a browsable history list must not
+     * re-ingest it — the store is already correct and re-adding would only
+     * churn it.
+     */
+    private void handleUserListData(String url, String json) {
+
+        pageFetchInFlight = false;
+
+        if (!listMode) return;
+
+        JSONObject root = parseJsonObject(json);
+
+        if (root == null) return;
+
+        ScopedVideoRepository.Kind kind = scopedRepository.getKind();
+
+        // Guard against a body from another list's fetch (e.g. a sticky capture
+        // from an earlier navigation) landing here.
+        if (kind == ScopedVideoRepository.Kind.COLLECTION
+                && !isCollectsVideoListUrl(url) && !isCollectVideosApiUrl(url)) {
+
+            Log.d(TAG, "ignoring non-collection body for collection list: " + url);
+
+            return;
+
+        }
+
+        if (kind == ScopedVideoRepository.Kind.LIKE && !isLikesApiUrl(url)) {
+
+            Log.d(TAG, "ignoring non-likes body for likes list: " + url);
+
+            return;
+
+        }
+
+        JSONArray list = root.optJSONArray("aweme_list");
+
+        if (list == null) list = root.optJSONArray("awemeList");
+
+        boolean gotVideos = list != null && list.length() > 0;
+
+        if (kind == ScopedVideoRepository.Kind.COLLECTION) {
+
+            handleCollectVideosBody(url, root, list, gotVideos);
+
+            return;
+
+        }
+
+        updateListCursor(root, list);
+
+        if (gotVideos) {
+
+            Log.d(TAG, "list body count=" + list.length() + " kind=" + kind + " from " + url);
+
+            scopedRepository.addAwemeList(list);
+
+            listFetchFailures = 0;
+
+        } else if (scopedRepository.hasMore()) {
+
+            handler.postDelayed(this::requestListNextPage, 1_000);
+
+        }
+
+    }
+
+    /**
+     * 收藏 is assembled from two sources into one flat grid. This handles a
+     * body from either: the 视频 tab's own pages, or one 素材 folder's videos.
+     * <p>
+     * The 视频 tab is paged normally. When it comes back with nothing — the
+     * account keeps its collections in 素材 folders instead — the folder pass
+     * starts: each folder's videos are appended, then the next folder is asked
+     * for ({@link #continueCollectAfterPage}). The folders are drained one at a
+     * time because there is no endpoint that returns them concatenated.
+     */
+    private void handleCollectVideosBody(String url, JSONObject root, JSONArray list,
+                                         boolean gotVideos) {
+
+        // Inside the folder pass: a folder can itself page, so keep going while
+        // it has more, then move to the next folder.
+        if (materialFolderId != null) {
+
+            updateListCursor(root, list);
+
+            if (gotVideos) {
+
+                Log.d(TAG, "material folder body count=" + list.length()
+                        + " folder=" + materialFolderId);
+
+                scopedRepository.addAwemeList(list);
+
+                listFetchFailures = 0;
+
+            }
+
+            if (scopedRepository.hasMore() && listPagesFetched < MAX_LIST_PAGES) {
+
+                handler.postDelayed(this::requestListNextPage, 1_000);
+
+            } else {
+
+                handler.postDelayed(this::continueCollectAfterPage, 600);
+
+            }
+
+            return;
+
+        }
+
+        // Still on the 视频 tab. This endpoint pages by cursor, so advance it
+        // the way the other flat lists do before deciding whether to continue.
+        updateListCursor(root, list);
+
+        if (gotVideos) {
+
+            Log.d(TAG, "collect video tab count=" + list.length());
+
+            scopedRepository.addAwemeList(list);
+
+            listFetchFailures = 0;
+
+        }
+
+        // More of the 视频 tab to come: scroll drives it via kickstartPaging();
+        // only an empty page is worth pulling eagerly, to step over a gap.
+        if (scopedRepository.hasMore()) {
+
+            if (gotVideos) return;
+
+            handler.postDelayed(this::requestListNextPage, 1_000);
+
+            return;
+
+        }
+
+        // The 视频 tab is done (or was empty). 素材 folders also hold collected
+        // videos, so drain them into the same grid. Guarded so the folder list
+        // is only ever asked for once, even when the account has no 素材 tab.
+        if (!materialFoldersRequested) {
+
+            Log.d(TAG, "collect video tab done; appending 素材 folders");
+
+            materialFoldersRequested = true;
+
+            listCursor = 0;
+
+            listPagesFetched = 0;
+
+            scopedRepository.setHasMore(true);
+
+            handler.postDelayed(this::requestMaterialFolderList, 600);
+
+            return;
+
+        }
+
+        scopedRepository.releasePageRequest();
+
+    }
+
+    /**
+     * Moves the 收藏 browse on after one material folder's videos landed:
+     * the next folder if there is one, otherwise stop.
+     */
+    private void continueCollectAfterPage() {
+
+        if (!listMode) return;
+
+        if (advanceToNextMaterialFolder()) {
+
+            requestListNextPage();
+
+        } else {
+
+            scopedRepository.setHasMore(false);
+
+            scopedRepository.releasePageRequest();
+
+        }
+
+    }
+
+    /** Handles the 素材 folder-list body ({@code /collects/list/}). */
+    private void handleCollectFoldersData(String url, String json) {
+
+        pageFetchInFlight = false;
+
+        if (!listMode || !isCollectsListUrl(url)) return;
+
+        JSONObject root = parseJsonObject(json);
+
+        if (root == null) return;
+
+        JSONArray folders = root.optJSONArray("collects_list");
+
+        boolean hasMore = root.optInt("has_more", 0) != 0;
+
+        scopedRepository.setFoldersHaveMore(hasMore);
+
+        if (folders != null && folders.length() > 0) {
+
+            Log.d(TAG, "collect folders count=" + folders.length() + " from " + url);
+
+            scopedRepository.addCollectFolderList(folders);
+
+            listFetchFailures = 0;
+
+        }
+
+        // Start draining the folders into the flat grid; each folder's videos
+        // are appended and {@link #continueCollectAfterPage} walks to the next.
+        if (advanceToNextMaterialFolder()) {
+
+            requestListNextPage();
+
+        } else {
+
+            scopedRepository.setHasMore(false);
+
+            scopedRepository.releasePageRequest();
+
+        }
+
+    }
+
+    private void handleListFetchFailed(String reason) {
+
+        pageFetchInFlight = false;
+
+        scopedRepository.releasePageRequest();
+
+        Log.w(TAG, "list fetch failed: " + reason);
+
+        if (!listMode) return;
+
+        listFetchFailures++;
+
+        if (listFetchFailures >= MAX_LIST_FETCH_FAILURES) {
+
+            listFetchFailures = 0;
+
+            notifyStatus("列表加载失败，请稍后重试");
+
+            return;
+
+        }
+
+        handler.postDelayed(this::requestListNextPage, 1_500);
+
+    }
+
+    /** Parses a JSON object body, logging (not throwing) on failure. */
+    private JSONObject parseJsonObject(String json) {
+
+        if (json == null || json.isEmpty() || !json.trim().startsWith("{")) return null;
+
+        try {
+
+            return new JSONObject(json.trim());
+
+        } catch (Exception e) {
+
+            Log.w(TAG, "list body parse failed", e);
+
+            return null;
+
+        }
+
+    }
+
+    /** Advances the list pagination cursor/page count from a video-list body. */
+    private void updateListCursor(JSONObject root, JSONArray list) {
+
+        listPagesFetched++;
+
+        boolean hasMore = root.optInt("has_more", 0) != 0;
+
+        if (root.has("max_cursor")) {
+
+            listCursor = root.optLong("max_cursor", listCursor);
+
+        } else if (root.has("cursor")) {
+
+            listCursor = root.optLong("cursor", listCursor);
+
+        }
+
+        // A short page with has_more=0 is how every one of these lists ends.
+        scopedRepository.setHasMore(hasMore && (list == null || list.length() > 0));
 
     }
 
@@ -2128,6 +3235,44 @@ public final class FeedPumpController implements PageRequester {
 
             }
 
+            // In native mode the for-you queue is owned by the native transport.
+            // The signer WebView built on demand by loadCreatorProfile /
+            // loadUserList still boots the SPA, which fires its own feed XHRs —
+            // and while browsing a list it stays on the feed page, so those keep
+            // coming. Letting them in would rewrite the pagination cursor the
+            // native transport pages with and double-fill the queue, so in this
+            // mode every page feed body is dropped. Creator posts and the
+            // account lists are different paths and are unaffected.
+            if (nativeTransport && !handlingNativeBody && isFeedApiUrl(url)) {
+
+                Log.d(TAG, "ignoring page feed capture (native transport owns the queue)");
+
+                return;
+
+            }
+
+
+
+            // Account-scoped browsable lists (收藏/喜欢) are captured by our own
+            // signed fetches, not by mirroring the page — route them before the
+            // for-you gate, which deliberately rejects exactly these URLs.
+            if (listMode && isCollectsListUrl(url)) {
+
+                handleCollectFoldersData(url, trimmed);
+
+                return;
+
+            }
+
+            if (listMode && (isCollectsVideoListUrl(url) || isLikesApiUrl(url)
+                    || isCollectVideosApiUrl(url))) {
+
+                handleUserListData(url, trimmed);
+
+                return;
+
+            }
+
 
 
             JSONArray list = extractAwemeList(root);
@@ -2254,6 +3399,34 @@ public final class FeedPumpController implements PageRequester {
 
         if (list == null) list = root.optJSONArray("awemeList");
 
+        // Browsing the history list (long-press menu) reuses this same endpoint
+        // and bridge method. Route it to the scoped buffer and leave the
+        // background sync's own cursor/page state untouched, so a browse does
+        // not disturb the watched-store sync that runs at startup.
+        if (listMode && scopedRepository.getKind() == ScopedVideoRepository.Kind.HISTORY) {
+
+            pageFetchInFlight = false;
+
+            updateListCursor(root, list);
+
+            if (list != null && list.length() > 0) {
+
+                Log.d(TAG, "history list body count=" + list.length());
+
+                scopedRepository.addAwemeList(list);
+
+                listFetchFailures = 0;
+
+            } else if (scopedRepository.hasMore()) {
+
+                handler.postDelayed(this::requestListNextPage, 1_000);
+
+            }
+
+            return;
+
+        }
+
 
 
         String batchKey = historyBatchKey(root, list);
@@ -2374,7 +3547,17 @@ public final class FeedPumpController implements PageRequester {
      */
     public void loadCreatorProfile(String secUid) {
 
-        if (webView == null || secUid == null || secUid.isEmpty()) return;
+        if (secUid == null || secUid.isEmpty()) return;
+
+        // Native mode has no page yet: build the signer context on demand rather
+        // than returning silently, which is what used to happen here.
+        if (webView == null) {
+
+            ensureSignerWebView(() -> loadCreatorProfile(secUid));
+
+            return;
+
+        }
 
         creatorMode = true;
 
@@ -2437,10 +3620,379 @@ public final class FeedPumpController implements PageRequester {
 
 
 
+    /**
+     * Begins browsing one of the account-scoped lists from the long-press menu.
+     * Flat for 喜欢/历史; for 收藏 this loads the folder grid first, and
+     * {@link #loadCollectFolder} descends into one.
+     * <p>
+     * Nothing here feeds the for-you queue — see {@link ScopedVideoRepository}.
+     */
+    public void loadUserList(ScopedVideoRepository.Kind kind, String title) {
+
+        if (kind == null) return;
+
+        // 历史 is the one list that does not need a page to sign — the endpoint
+        // answers an unsigned request in a real session. Fetch it natively so
+        // opening 历史观看 in native mode does not pay for a whole SPA boot.
+        if (nativeTransport && kind == ScopedVideoRepository.Kind.HISTORY) {
+
+            loadUserListNatively(kind, title);
+
+            return;
+
+        }
+
+        // Native mode has no page yet: build the signer context on demand.
+        if (webView == null) {
+
+            ensureSignerWebView(() -> loadUserList(kind, title));
+
+            return;
+
+        }
+
+        listMode = true;
+
+        materialFolderId = null;
+
+        materialFolderIndex = -1;
+
+        materialFoldersRequested = false;
+
+        listCursor = 0;
+
+        listPagesFetched = 0;
+
+        listFetchFailures = 0;
+
+        pageFetchInFlight = false;
+
+        pageFetchRetryCount = 0;
+
+        scopedRepository.startFlatSession(kind, title);
+
+        if (kind == ScopedVideoRepository.Kind.COLLECTION) {
+            notifyStatus("正在加载收藏视频…");
+        } else {
+            notifyStatus(kind == ScopedVideoRepository.Kind.LIKE
+                    ? "正在加载喜欢列表…" : "正在加载观看历史…");
+        }
+
+        probeSignerThen(this::requestListNextPage);
+    }
+
+    /**
+     * Opens 历史观看 without a WebView. The endpoint needs no signature in a real
+     * session (measured {@code 200 items=20}), so this is the one account list
+     * that can be browsed in pure native mode.
+     * <p>
+     * It still routes through {@link #handleHistoryData}, whose
+     * {@code listMode} branch fills the scoped repository — the same body path
+     * the script fetch used, so the grid, cursor and has-more bookkeeping are
+     * unchanged. Only the transport differs.
+     */
+    private void loadUserListNatively(ScopedVideoRepository.Kind kind, String title) {
+
+        listMode = true;
+
+        materialFolderId = null;
+
+        materialFolderIndex = -1;
+
+        materialFoldersRequested = false;
+
+        listCursor = 0;
+
+        listPagesFetched = 0;
+
+        listFetchFailures = 0;
+
+        pageFetchInFlight = false;
+
+        pageFetchRetryCount = 0;
+
+        scopedRepository.startFlatSession(kind, title);
+
+        notifyStatus("正在加载观看历史…");
+
+        requestListNextPage();
+
+    }
+
+    /**
+     * Verifies the page can actually sign (a real {@code a_bogus}/{@code X-Bogus},
+     * not merely an {@code acrawler} object) before a list fetch, then runs
+     * {@code onReady}. Mirrors {@link #loadCreatorProfile}'s probe: a captcha
+     * interstitial leaves {@code byted_acrawler} missing, and firing four
+     * doomed fetch attempts at it just burns seconds.
+     */
+    private void probeSignerThen(Runnable onReady) {
+
+        if (webView == null) return;
+
+        webView.evaluateJavascript(
+                FeedHookScripts.SIGN_HELPERS
+                        + FeedHookScripts.URL_HELPERS
+                        + "(function(){try{"
+                        + "var can=typeof tvdyCanSign==='function'&&tvdyCanSign();"
+                        + "var ac=typeof tvdyFindAcrawler==='function'&&!!tvdyFindAcrawler();"
+                        + "return JSON.stringify({can:!!can,has:!!ac,p:(location.pathname||'')});"
+                        + "}catch(e){return '{}';}})();",
+                value -> {
+                    if (!listMode) return;
+                    boolean canSign = false;
+                    try {
+                        String raw = value;
+                        if (raw != null && raw.length() >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+                            raw = new JSONObject("{\"v\":" + value + "}").getString("v");
+                        }
+                        JSONObject o = new JSONObject(raw != null ? raw : "{}");
+                        canSign = o.optBoolean("can", false);
+                        Log.d(TAG, "list probe path=" + o.optString("p", "")
+                                + " canSign=" + canSign + " hasSigner=" + o.optBoolean("has", false));
+                    } catch (Exception e) {
+                        Log.d(TAG, "list probe parse failed: " + value);
+                    }
+                    if (canSign) {
+                        onReady.run();
+                    } else {
+                        Log.w(TAG, "list: sign unavailable");
+                        notifyStatus("列表加载失败：签名不可用，请稍后重试");
+                        scopedRepository.releasePageRequest();
+                    }
+                });
+    }
+
+    /** Issues the next fetch for whichever list is live. */
+    private void requestListNextPage() {
+
+        if (!listMode) {
+            scopedRepository.releasePageRequest();
+            return;
+        }
+
+        // 历史 is fetched natively even in native mode — see loadUserListNatively.
+        // Every other list needs the page's signer, so it still needs a WebView.
+        if (nativeTransport && scopedRepository.getKind() == ScopedVideoRepository.Kind.HISTORY) {
+
+            requestHistoryListNatively();
+
+            return;
+
+        }
+
+        if (webView == null) {
+            scopedRepository.releasePageRequest();
+            return;
+        }
+
+        if (pageFetchInFlight) return;
+
+        if (!scopedRepository.hasMore()) {
+            scopedRepository.releasePageRequest();
+            return;
+        }
+
+        if (listPagesFetched >= MAX_LIST_PAGES) {
+            scopedRepository.releasePageRequest();
+            return;
+        }
+
+        pageFetchInFlight = true;
+
+        apiCallsSeenAtNudge = apiCallsSeen;
+
+        pageFetchTimeoutExtensions = 0;
+
+        schedulePageFetchTimeout();
+
+        String script;
+        ScopedVideoRepository.Kind kind = scopedRepository.getKind();
+        if (kind == ScopedVideoRepository.Kind.HISTORY) {
+            Log.d(TAG, "fetch watch history list cursor=" + listCursor);
+            script = FeedHookScripts.buildFetchHistoryScript(listCursor);
+        } else if (kind == ScopedVideoRepository.Kind.COLLECTION) {
+            // 收藏 › 视频 tab is the flat list. 收集 in 素材 folders is the one
+            // other place a user's collected videos live, so once the video tab
+            // has nothing more to give, drain those folders into the same grid
+            // instead of showing a near-empty list.
+            if (materialFolderId != null) {
+                Log.d(TAG, "fetch material folder videos folder=" + materialFolderId
+                        + " cursor=" + listCursor);
+                script = FeedHookScripts.buildFetchCollectItemsScript(materialFolderId, listCursor);
+            } else {
+                Log.d(TAG, "fetch collect videos cursor=" + listCursor);
+                script = FeedHookScripts.buildFetchCollectVideosScript(listCursor);
+            }
+        } else {
+            Log.d(TAG, "fetch likes cursor=" + listCursor);
+            script = FeedHookScripts.buildFetchLikesScript(listCursor);
+        }
+
+        webView.evaluateJavascript(script, null);
+
+    }
+
+    /**
+     * One page of the 历史观看 browse, fetched without a WebView.
+     * <p>
+     * Deliberately uses {@code pageFetchInFlight} but never arms
+     * {@link #schedulePageFetchTimeout}: that timeout exists to bound an
+     * {@code evaluateJavascript} round-trip through the page, and there is no
+     * script here for it to time out. The body lands in
+     * {@link #handleHistoryData}, whose {@code listMode} branch owns the rest.
+     */
+    private void requestHistoryListNatively() {
+
+        if (pageFetchInFlight) return;
+
+        if (!scopedRepository.hasMore()) {
+            scopedRepository.releasePageRequest();
+            return;
+        }
+
+        if (listPagesFetched >= MAX_LIST_PAGES) {
+            scopedRepository.releasePageRequest();
+            return;
+        }
+
+        pageFetchInFlight = true;
+
+        Log.d(TAG, "fetch watch history list natively cursor=" + listCursor);
+
+        String url = FeedApi.historyUrl(listCursor);
+
+        if (!FeedApi.requestBody(url, false, new FeedApi.BodyCallback() {
+
+            @Override
+            public void onBody(String bodyUrl, String body) {
+
+                handler.post(() -> {
+
+                    pageFetchInFlight = false;
+
+                    handleHistoryData(bodyUrl, body);
+
+                });
+
+            }
+
+            @Override
+            public void onFailed(String reason, boolean blocked) {
+
+                handler.post(() -> {
+
+                    pageFetchInFlight = false;
+
+                    // A `busy` client never made the request, so it says nothing
+                    // about the endpoint — back off without consuming a strike.
+                    if (FeedApi.REASON_BUSY.equals(reason)) {
+
+                        scopedRepository.releasePageRequest();
+
+                        handler.postDelayed(
+                                FeedPumpController.this::requestHistoryListNatively, 1_000);
+
+                        return;
+
+                    }
+
+                    handleListFetchFailed(reason);
+
+                });
+
+            }
+
+        })) {
+
+            pageFetchInFlight = false;
+
+            scopedRepository.releasePageRequest();
+
+        }
+
+    }
+
+    /**
+     * Steps the 素材 pass to the next folder, appending its videos to the same
+     * flat grid as the 视频 tab. Returns {@code false} once every folder in the
+     * list has been visited (or there are none).
+     */
+    private boolean advanceToNextMaterialFolder() {
+
+        int next = materialFolderIndex + 1;
+
+        if (next >= scopedRepository.folderCount()) return false;
+
+        FeedFolder folder = scopedRepository.getFolderAt(next);
+        if (folder == null || folder.id == null || folder.id.isEmpty()) return false;
+
+        materialFolderIndex = next;
+        materialFolderId = folder.id;
+        // Each folder pages from its own start.
+        listCursor = 0;
+        listPagesFetched = 0;
+        scopedRepository.setHasMore(true);
+
+        return true;
+    }
+
+    /** Issues the 素材 folder-list fetch that seeds {@link #advanceToNextMaterialFolder}. */
+    private void requestMaterialFolderList() {
+
+        if (webView == null || !listMode) return;
+
+        pageFetchInFlight = true;
+        apiCallsSeenAtNudge = apiCallsSeen;
+        pageFetchTimeoutExtensions = 0;
+        schedulePageFetchTimeout();
+        Log.d(TAG, "fetch collect folders cursor=" + listCursor);
+        webView.evaluateJavascript(FeedHookScripts.buildFetchCollectFoldersScript(listCursor), null);
+
+    }
+
+    public boolean isListMode() {
+
+        return listMode;
+
+    }
+
+    /** Fetches used by the long-press list feature: likes / collection folders / collection items. */
+    private static boolean isLikesApiUrl(String url) {
+
+        return url != null && url.contains("douyin.com") && url.contains("/aweme/favorite/");
+
+    }
+
+    private static boolean isCollectsListUrl(String url) {
+
+        return url != null && url.contains("douyin.com") && url.contains("/collects/list/");
+
+    }
+
+    private static boolean isCollectsVideoListUrl(String url) {
+
+        return url != null && url.contains("douyin.com") && url.contains("/collects/video/list/");
+
+    }
+
+    /** 收藏 › 视频 tab. Distinct from the 素材 folder list above. */
+    private static boolean isCollectVideosApiUrl(String url) {
+
+        return url != null && url.contains("douyin.com") && url.contains("/aweme/listcollection/");
+
+    }
+
     /** Returns the pump to the global recommend feed after leaving creator browse. */
     public void restoreFeedPump() {
 
         if (webView == null) return;
+
+        // If the user backed out before the on-demand signer WebView became
+        // ready, drop the browse that was waiting on it — otherwise it would
+        // fire late and strand the pump in creator/list mode with the feed UI
+        // on screen, which stops the native transport from paginating.
+        pendingSignerAction = null;
 
         boolean wasOnProfile = creatorNavigatedToProfile;
 
@@ -2451,6 +4003,8 @@ public final class FeedPumpController implements PageRequester {
         creatorNavigatedToProfile = false;
 
         creatorPaginationState.reset();
+
+        clearListMode();
 
         pageFetchInFlight = false;
 
@@ -2467,6 +4021,11 @@ public final class FeedPumpController implements PageRequester {
             listener.onWatchHistoryUpdated();
 
         }
+
+        // A signer-only page is not carrying the feed, so there is nothing to
+        // reload and the 精选 ladder must not be armed — the native transport
+        // still owns the queue.
+        if (signerOnly) return;
 
         // Only reload feed if we left jingxuan/home for the profile SPA.
         if (wasOnProfile) {
@@ -2492,6 +4051,42 @@ public final class FeedPumpController implements PageRequester {
     public String getActiveCreatorSecUid() {
 
         return activeCreatorSecUid;
+
+    }
+
+    /** Leaves any list session and drops its buffer, without touching creator state. */
+    private void clearListMode() {
+
+        if (!listMode && materialFolderId == null) return;
+
+        listMode = false;
+
+        materialFolderId = null;
+
+        materialFolderIndex = -1;
+
+        materialFoldersRequested = false;
+
+        listCursor = 0;
+
+        listPagesFetched = 0;
+
+        listFetchFailures = 0;
+
+        scopedRepository.reset();
+
+    }
+
+    /** Ends an account-list session and returns the pump to the for-you feed. */
+    public void exitUserList() {
+
+        clearListMode();
+
+        pageFetchInFlight = false;
+
+        pageFetchRetryCount = 0;
+
+        cancelPageFetchTimeout();
 
     }
 

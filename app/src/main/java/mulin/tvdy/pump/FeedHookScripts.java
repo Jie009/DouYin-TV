@@ -649,6 +649,140 @@ final class FeedHookScripts {
                 + "})();";
     }
 
+    /** Likes list ({@code /aweme/v1/web/aweme/favorite/}), paginated by {@code max_cursor}. */
+    static String buildFetchLikesScript(long maxCursor) {
+        return buildSignedListFetchScript(
+                "/aweme/v1/web/aweme/favorite/",
+                "u.searchParams.set('count','18');"
+                        + "u.searchParams.set('max_cursor'," + jsString(String.valueOf(maxCursor)) + ");"
+                        + "u.searchParams.set('min_cursor','0');",
+                "onUserListData", "onListFetchFailed");
+    }
+
+    /**
+     * 收藏 › 视频 tab: the flat list of videos the user collected.
+     * <p>
+     * This one is a <b>POST</b> — the only account list that is. A GET to the
+     * same path 404s ({@code Unsupported path(Janus)}), which is how this
+     * endpoint hid for a while behind the folder-shaped 素材 tab.
+     */
+    static String buildFetchCollectVideosScript(long cursor) {
+        return buildSignedListFetchScript(
+                "/aweme/v1/web/aweme/listcollection/",
+                "u.searchParams.set('count','18');"
+                        + "u.searchParams.set('cursor'," + jsString(String.valueOf(cursor)) + ");",
+                "onUserListData", "onListFetchFailed", true);
+    }
+
+    /** 收藏 › 素材 tab: the folders ({@code /aweme/v1/web/collects/list/}). */
+    static String buildFetchCollectFoldersScript(long cursor) {
+        return buildSignedListFetchScript(
+                "/aweme/v1/web/collects/list/",
+                "u.searchParams.set('count','20');"
+                        + "u.searchParams.set('cursor'," + jsString(String.valueOf(cursor)) + ");",
+                "onCollectFoldersData", "onListFetchFailed");
+    }
+
+    /** The videos inside one 素材 folder. */
+    static String buildFetchCollectItemsScript(String collectsId, long cursor) {
+        return buildSignedListFetchScript(
+                "/aweme/v1/web/collects/video/list/",
+                "u.searchParams.set('collects_id'," + jsString(collectsId) + ");"
+                        + "u.searchParams.set('count','18');"
+                        + "u.searchParams.set('cursor'," + jsString(String.valueOf(cursor)) + ");",
+                "onUserListData", "onListFetchFailed");
+    }
+
+    /**
+     * Shared body for the account-list fetches (likes / collection folders /
+     * collection items) — history reuses {@link #buildFetchHistoryScript}.
+     * Walks the same sign-then-fetch dance as {@link #buildFetchCreatorPostScript}:
+     * poll briefly for {@code byted_acrawler} (it often lands a beat after
+     * navigation), but give up fast once the object is present and still signs
+     * nothing, rather than burning seconds on retries.
+     * <p>
+     * The body is delivered explicitly through the bridge rather than left to
+     * the page's own fetch hook, so a list fetch is captured even if the hook
+     * missed it — and so the response is read twice at most, once here and once
+     * by whoever else wanted it.
+     *
+     * @param path         absolute API path; the query is built by {@code paramJs}
+     * @param paramJs      JS setting {@code u.searchParams}, run after the common params
+     * @param bridgeMethod {@code AndroidBridge} method receiving {@code (url, body)}
+     * @param failBridge   {@code AndroidBridge} method receiving a failure reason
+     */
+    private static String buildSignedListFetchScript(String path, String paramJs,
+                                                     String bridgeMethod, String failBridge) {
+        return buildSignedListFetchScript(path, paramJs, bridgeMethod, failBridge, false);
+    }
+
+    /**
+     * @param post {@code true} for the one account list served over POST
+     *             ({@code /aweme/listcollection/} — a GET to it 404s)
+     */
+    private static String buildSignedListFetchScript(String path, String paramJs,
+                                                     String bridgeMethod, String failBridge,
+                                                     boolean post) {
+        // The signed URL (and therefore a_bogus) covers the query string only;
+        // an empty JSON body is what the page's own client sends here.
+        String fetchInit = post
+                ? "{method:'POST',credentials:'include',referrer:'https://www.douyin.com/',"
+                        + "headers:{'Content-Type':'application/json'},body:'{}'}"
+                : "{credentials:'include',referrer:'https://www.douyin.com/'}";
+        return SIGN_HELPERS + URL_HELPERS
+                + "(function(){"
+                + "function buildUrl(){"
+                + "var u=tvdyMakeUrl(" + jsString(path) + ");"
+                + "u.searchParams.set('device_platform','webapp');"
+                + "u.searchParams.set('aid','6383');"
+                + "u.searchParams.set('channel','channel_pc_web');"
+                + "u.searchParams.set('pc_client_type','1');"
+                + "u.searchParams.set('cookie_enabled','true');"
+                + "u.searchParams.set('screen_width','1280');"
+                + "u.searchParams.set('screen_height','720');"
+                + "u.searchParams.set('browser_language','zh-CN');"
+                + "u.searchParams.set('browser_platform','Win32');"
+                + "u.searchParams.set('browser_name','Chrome');"
+                + "u.searchParams.set('browser_version','131.0.0.0');"
+                + "u.searchParams.set('browser_online','true');"
+                + "u.searchParams.set('engine_name','Blink');"
+                + "u.searchParams.set('engine_version','131.0.0.0');"
+                + "u.searchParams.set('os_name','Windows');"
+                + "u.searchParams.set('os_version','10');"
+                + "u.searchParams.set('platform','PC');"
+                + paramJs
+                + "return u;"
+                + "}"
+                + "function fail(r){try{if(window.AndroidBridge&&window.AndroidBridge." + failBridge + "){"
+                + "window.AndroidBridge." + failBridge + "(String(r));}}catch(e){}}"
+                + "function doFetch(u){"
+                + "console.log('tvdy-pump list fetch " + path + " url='+u.toString().slice(0,140));"
+                + "fetch(u.toString()," + fetchInit + ")"
+                + ".then(function(resp){"
+                + "return resp.text().then(function(text){"
+                + "if(!window.AndroidBridge)return;"
+                + "if(!resp.ok){fail('http '+resp.status);return;}"
+                + "window.AndroidBridge." + bridgeMethod + "(u.toString(),text);"
+                + "});"
+                + "})"
+                + ".catch(function(err){fail(String(err));});"
+                + "}"
+                + "var tries=0;"
+                + "function attempt(){"
+                + "try{"
+                + "var u=buildUrl();"
+                + "if(tvdySignGetUrl(u)){doFetch(u);return;}"
+                + "var ac=tvdyFindAcrawler();"
+                + "if(ac&&tries>=2){fail('sign empty');return;}"
+                + "}catch(e){}"
+                + "tries++;"
+                + "if(tries>=4){fail('no signer');return;}"
+                + "setTimeout(attempt,150);"
+                + "}"
+                + "attempt();"
+                + "})();";
+    }
+
     static String buildReportPlayScript(String awemeId, long playMs) {
         return "(function(){"
                 + "try{"

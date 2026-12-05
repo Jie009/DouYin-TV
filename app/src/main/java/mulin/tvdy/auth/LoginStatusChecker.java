@@ -1,17 +1,14 @@
 package mulin.tvdy.auth;
 
-import android.app.Activity;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.ViewGroup;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
+import android.util.Log;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
-import mulin.tvdy.DouyinConstants;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import mulin.tvdy.data.FeedApi;
 
 /**
  * One-shot check of whether the Cookie currently sitting in the process-wide
@@ -20,130 +17,208 @@ import mulin.tvdy.DouyinConstants;
  * whether it merely *contained* a non-empty {@code sessionid} string, which
  * is all {@link CookieImportHelper} itself can verify from the pasted text
  * alone. A stale, revoked, or mistyped session id would still pass that
- * check and still show up in {@code document.cookie}, so it's not a
- * trustworthy "am I really logged in?" signal by itself.
+ * check, so it's not a trustworthy "am I really logged in?" signal by itself.
  * <p>
- * This instead loads douyin.com's own account page in a throwaway hidden
- * WebView - sharing the same {@code CookieManager}, so whatever Cookie is
- * currently applied rides along automatically, exactly like a real browser
- * tab would - and reads back what that page itself decided: douyin renders
- * a literal "未登录" ("not logged in") heading in place of the real profile
- * content whenever the session it received wasn't accepted server-side,
- * which is a far stronger signal than anything inferable purely from the
- * cookie string. Confirmed by loading this page with no cookie at all
- * during development, which reliably shows that heading.
+ * <b>Native since 2026-10-31.</b> This used to load
+ * {@code douyin.com/user/self} in a throwaway hidden WebView, wait for it to
+ * render, and scrape the nickname out of the DOM - which meant a Chromium boot
+ * plus a full page load, on the startup path, purely to read two fields. It now
+ * asks {@code /aweme/v1/web/user/profile/self/} directly through
+ * {@link FeedApi}, the same unsigned, {@code Referer}-carrying request the feed
+ * already uses. Responses are ~14KB and arrive on the same worker thread as the
+ * feed, with no WebView involved.
  * <p>
- * Deliberately independent of {@link mulin.tvdy.pump.FeedPumpController}'s
- * own WebView: reusing that one would mean navigating it away from the feed
- * URL and back, disrupting whatever pagination state it's mid-flight on.
+ * The endpoint was chosen because, unlike the account <em>list</em> endpoints
+ * (likes, collections, creator posts), it is not behind the signature gate:
+ * measured 2026-10-31 in a real session it returned {@code status_code=0} with
+ * the real nickname, unsigned and with no {@code uifid}. Signed out it returns
+ * {@code status_code=8} and {@code user=null} rather than refusing - a definite
+ * answer, which is exactly what this class needs to distinguish "cookie is dead"
+ * from "check could not run". Full evidence in
+ * {@code docs/webview-removal-plan.md}.
+ * <p>
+ * <b>Why not reuse the pump's WebView</b> (the original reasoning, still worth
+ * keeping): navigating it away from the feed URL and back would disrupt
+ * whatever pagination state it was mid-flight on. That concern is now moot -
+ * there is no WebView - but the same principle is why this goes through
+ * {@link FeedApi} rather than through any player-side transport.
  */
 public final class LoginStatusChecker {
 
-    private static final String CHECK_URL = "https://www.douyin.com/user/self?from_nav=1";
-    /** Gives the page's own client-side rendering a moment to settle after load before reading it. */
-    private static final long EXTRACT_DELAY_MS = 600;
-    private static final long TIMEOUT_MS = 12_000;
+    private static final String TAG = "LoginStatus";
 
-    private static final String EXTRACT_SCRIPT =
-            "(function(){"
-                    + "try{"
-                    + "var h=document.querySelector('h1,[role=\"heading\"]');"
-                    + "var text=h?h.innerText.trim():'';"
-                    + "if(!text||text.indexOf('\u672a\u767b\u5f55')!==-1){"
-                    + "return JSON.stringify({loggedIn:false});"
-                    + "}"
-                    // No stable class name to key off of (these are hashed
-                    // CSS-module names that change across deployments), so
-                    // pick the avatar heuristically instead: the largest
-                    // roughly-square image on the page. The one real
-                    // candidate that beat this in testing was a background
-                    // banner image, which is comfortably non-square, so the
-                    // aspect-ratio filter alone rules it out.
-                    + "var avatarUrl=null;"
-                    + "try{"
-                    + "var imgs=Array.prototype.slice.call(document.querySelectorAll('img'));"
-                    + "var candidates=imgs.filter(function(i){"
-                    + "var w=i.naturalWidth,hh=i.naturalHeight;"
-                    + "return w>=80&&w<=900&&hh>=80&&hh<=900&&Math.abs(w-hh)<=Math.max(w,hh)*0.15;"
-                    + "});"
-                    + "candidates.sort(function(a,b){"
-                    + "return (b.naturalWidth*b.naturalHeight)-(a.naturalWidth*a.naturalHeight);"
-                    + "});"
-                    + "if(candidates.length)avatarUrl=candidates[0].src;"
-                    + "}catch(e){}"
-                    + "return JSON.stringify({loggedIn:true,nickname:text,avatarUrl:avatarUrl});"
-                    + "}catch(e){"
-                    + "return JSON.stringify({loggedIn:false,error:String(e)});"
-                    + "}"
-                    + "})();";
+    /**
+     * The signed-out response is a 343-byte {@code status_code=8} document, and
+     * the signed-in one ~14KB - both far below {@code FeedApi}'s 512-byte
+     * {@code MIN_PLAUSIBLE_BODY}, which exists to catch the 7-byte {@code blocked}
+     * page on <em>feed</em> requests. So this deliberately uses
+     * {@link FeedApi#requestSmallBody} and interprets {@code status_code} here,
+     * rather than letting the transport misclassify an honest signed-out answer
+     * as a rejection. Measured 2026-10-31:
+     * {@code tools/probe/ProfileSelfShape.java}.
+     */
+    private static final int STATUS_NOT_LOGGED_IN = 8;
+
+    /**
+     * Mirrors the old WebView path's budget for the same question. Kept as a
+     * named constant rather than folded into {@link FeedApi}'s own read timeout
+     * so the two can move independently: this one is a UI deadline (the cookie
+     * handoff overlay shows "verifying…" until it fires), not a transport limit.
+     */
+    private static final long TIMEOUT_MS = 12_000;
 
     public interface Callback {
         /**
-         * @param loggedIn  whether douyin's own account page rendered real
-         *                  profile content instead of its logged-out state
+         * @param loggedIn  douyin's servers accepted the current cookie as a
+         *                  live session
          * @param nickname  the signed-in account's display name if {@code loggedIn}, else {@code null}
-         * @param avatarUrl a best-effort guess at that account's avatar
-         *                  image URL if {@code loggedIn} (see
-         *                  {@link #EXTRACT_SCRIPT}), else {@code null} -
-         *                  never guaranteed correct, so callers should treat
-         *                  a failed/wrong image load as harmless
+         * @param avatarUrl that account's avatar image URL if {@code loggedIn},
+         *                  else {@code null} - the account's own {@code avatar_*},
+         *                  so unlike the old DOM scrape this is the real field
+         *                  rather than a "largest roughly-square image" guess
          */
         void onResult(boolean loggedIn, String nickname, String avatarUrl);
 
-        /** The check page never finished loading/responding within {@link #TIMEOUT_MS}. */
+        /** The check never produced a usable answer within {@link #TIMEOUT_MS}. */
         void onCheckFailed();
     }
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private ViewGroup container;
-    private WebView webView;
-    private boolean finished = false;
+    private final AtomicBoolean finished = new AtomicBoolean(false);
 
-    @SuppressWarnings("SetJavaScriptEnabled")
-    public void check(Activity host, ViewGroup container, Callback callback) {
-        this.container = container;
-        webView = new WebView(host);
-        // Same reasoning as FeedPumpController's pump WebView: kept tiny
-        // rather than never attached at all, since some OEM WebView builds
-        // throttle timers/rendering on zero-size/detached views.
-        container.addView(webView, new ViewGroup.LayoutParams(4, 4));
+    /**
+     * Runs the check and reports the verdict on the main thread.
+     * <p>
+     * Took no {@code Activity}/{@code ViewGroup} even when it did need a WebView
+     * to attach one to, so callers never had anything to pass; now it needs no
+     * Android view at all.
+     */
+    public void check(Callback callback) {
+        // Deadline first, so a worker that never reports still resolves the
+        // caller's UI. Matches the old WebView path's TIMEOUT_MS behaviour.
+        handler.postDelayed(() -> finishFailed(callback), TIMEOUT_MS);
 
-        WebSettings settings = webView.getSettings();
-        settings.setJavaScriptEnabled(true);
-        settings.setUserAgentString(DouyinConstants.DESKTOP_USER_AGENT);
-        // No feed video playback happens on this throwaway profile page, but
-        // block autoplay of any preview clips it might render anyway.
-        settings.setMediaPlaybackRequiresUserGesture(true);
-
-        webView.setWebViewClient(new WebViewClient() {
+        String url = FeedApi.profileSelfUrl();
+        boolean dispatched = FeedApi.requestSmallBody(url, new FeedApi.BodyCallback() {
             @Override
-            public void onPageFinished(WebView view, String url) {
-                super.onPageFinished(view, url);
-                handler.postDelayed(() -> runExtract(callback), EXTRACT_DELAY_MS);
+            public void onBody(String requested, String body) {
+                handler.post(() -> parseAndFinish(body, callback));
+            }
+
+            @Override
+            public void onFailed(String reason, boolean blocked) {
+                // Includes FeedApi.REASON_BUSY: the feed owns the single worker,
+                // so a check racing a feed page is a "could not run", not a
+                // verdict on the cookie. Reporting it as failure is what keeps
+                // the handoff overlay from declaring a good cookie dead.
+                Log.w(TAG, "profile/self check failed: " + reason
+                        + (blocked ? " (blocked)" : ""));
+                handler.post(() -> finishFailed(callback));
             }
         });
 
-        handler.postDelayed(() -> finishFailed(callback), TIMEOUT_MS);
-        webView.loadUrl(CHECK_URL);
+        if (!dispatched) {
+            // requestSmallBody reports through the callback in every path that
+            // returns false, but guard anyway: a silent no-op here would hang
+            // the handoff overlay until the deadline.
+            Log.w(TAG, "profile/self check not dispatched");
+        }
     }
 
-    private void runExtract(Callback callback) {
-        if (finished || webView == null) return;
-        webView.evaluateJavascript(EXTRACT_SCRIPT, raw -> {
-            try {
-                // evaluateJavascript hands back the JS return value itself
-                // JSON-encoded (i.e. a quoted string containing our
-                // JSON.stringify output) - unwrap that outer layer first.
-                String json = new JSONArray("[" + raw + "]").getString(0);
-                JSONObject obj = new JSONObject(json);
-                boolean loggedIn = obj.optBoolean("loggedIn", false);
-                String nickname = loggedIn ? obj.optString("nickname", null) : null;
-                String avatarUrl = loggedIn ? obj.optString("avatarUrl", null) : null;
-                finishResult(callback, loggedIn, nickname, avatarUrl);
-            } catch (Exception e) {
-                finishFailed(callback);
+    /**
+     * The three-valued answer this check can give. {@code loggedIn == null} means
+     * "could not tell", which is deliberately distinct from {@code false}: only a
+     * definite {@code false} may tear down a working session's UI.
+     */
+    static final class Verdict {
+        /** {@code TRUE} signed in, {@code FALSE} definitively signed out, {@code null} unknown. */
+        final Boolean loggedIn;
+        final String nickname;
+        final String avatarUrl;
+        /** Why this was unknown, for the caller to log; {@code null} when it wasn't. */
+        final String reason;
+
+        private Verdict(Boolean loggedIn, String nickname, String avatarUrl, String reason) {
+            this.loggedIn = loggedIn;
+            this.nickname = nickname;
+            this.avatarUrl = avatarUrl;
+            this.reason = reason;
+        }
+
+        static Verdict unknown(String reason) { return new Verdict(null, null, null, reason); }
+        static Verdict in(String nickname, String avatarUrl) {
+            return new Verdict(Boolean.TRUE, nickname, avatarUrl, null);
+        }
+        static Verdict out() { return new Verdict(Boolean.FALSE, null, null, null); }
+    }
+
+    /**
+     * Reads the verdict out of a {@code profile/self} body.
+     * <p>
+     * Deliberately a pure static function with <em>no Android types at all</em> -
+     * not even {@code Log}, which is a throwing stub in local unit tests. That is
+     * what lets {@code LoginStatusCheckerTest} pin both the signed-in and
+     * signed-out shapes against the real responses measured on the TV. The caller
+     * does the logging.
+     */
+    static Verdict parse(String body) {
+        try {
+            JSONObject root = new JSONObject(body);
+            int code = root.optInt("status_code", -1);
+            JSONObject user = root.optJSONObject("user");
+            String nickname = user != null ? user.optString("nickname", null) : null;
+
+            if (code == 0 && nickname != null && !nickname.isEmpty()) {
+                return Verdict.in(nickname, firstUrl(user.optJSONObject("avatar_thumb")));
             }
-        });
+
+            if (code == STATUS_NOT_LOGGED_IN || user == null) {
+                return Verdict.out();
+            }
+
+            // Anything else is an answer we do not understand well enough to
+            // call either way. Reporting "logged out" here would wipe a working
+            // session's menu, so it is deliberately "unknown" instead.
+            return Verdict.unknown("unexpected status_code=" + code);
+
+        } catch (Exception e) {
+            // A genuine "blocked" body is not JSON and lands here, as does any
+            // malformed response.
+            return Verdict.unknown("unparseable body: " + e);
+        }
+    }
+
+    /**
+     * Applies {@link #parse} to the callback. Runs on the main thread, so the
+     * callback is delivered on the same thread the WebView path used.
+     */
+    private void parseAndFinish(String body, Callback callback) {
+        if (finished.get()) return;
+        Verdict verdict = parse(body);
+        if (verdict.loggedIn == null) {
+            Log.w(TAG, "profile/self inconclusive: " + verdict.reason);
+            finishFailed(callback);
+        } else if (verdict.loggedIn) {
+            finishResult(callback, true, verdict.nickname, verdict.avatarUrl);
+        } else {
+            Log.d(TAG, "not logged in");
+            finishResult(callback, false, null, null);
+        }
+    }
+
+    /**
+     * First URL out of a douyin {@code {url_list:[...]}} holder.
+     * <p>
+     * Same shape {@code FeedVideo.firstUrl} reads, reimplemented rather than
+     * shared because that one is private to the feed's item parsing and this is
+     * one field off a profile object.
+     */
+    private static String firstUrl(JSONObject holder) {
+        if (holder == null) return null;
+        org.json.JSONArray list = holder.optJSONArray("url_list");
+        if (list == null || list.length() == 0) return null;
+        String url = list.optString(0, null);
+        return url == null || url.isEmpty() ? null : url;
     }
 
     private void finishResult(Callback callback, boolean loggedIn, String nickname, String avatarUrl) {
@@ -158,14 +233,8 @@ public final class LoginStatusChecker {
 
     /** @return {@code true} the first time this is called for this instance, {@code false} on every call after. */
     private boolean markFinished() {
-        if (finished) return false;
-        finished = true;
+        if (!finished.compareAndSet(false, true)) return false;
         handler.removeCallbacksAndMessages(null);
-        if (webView != null) {
-            container.removeView(webView);
-            webView.destroy();
-            webView = null;
-        }
         return true;
     }
 }
