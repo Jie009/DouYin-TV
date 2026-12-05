@@ -21,6 +21,17 @@ public final class CookieImportHelper {
     }
 
     /**
+     * Turns an imported cookie into a persistent one.
+     * <p>
+     * {@code Max-Age} in seconds, one year out — long enough that it never
+     * lapses while a user might still be using the app, short enough to be a
+     * normal cookie rather than an obvious outlier. {@code Path=/} so it covers
+     * every douyin endpoint, not just the root. See {@link #apply} for why the
+     * expiry matters at all.
+     */
+    private static final String PERSIST_ATTRS = "; Max-Age=31536000; Path=/";
+
+    /**
      * Parses a "name=value; name2=value2" cookie string - the same format
      * shown by a browser's "Cookie" request header or {@code document.cookie}
      * - and writes each pair into the process-wide {@link CookieManager} for
@@ -42,17 +53,40 @@ public final class CookieImportHelper {
         CookieManager cookieManager = CookieManager.getInstance();
         cookieManager.setAcceptCookie(true);
         boolean sawNonEmptySessionId = false;
-        for (String pair : trimmedInput.split(";")) {
+        for (String cookie : persistableCookies(trimmedInput)) {
+            cookieManager.setCookie(DouyinConstants.FEED_URL, cookie);
+            if (cookie.startsWith("sessionid=")) sawNonEmptySessionId = true;
+        }
+        cookieManager.flush();
+        return sawNonEmptySessionId;
+    }
+
+    /**
+     * Splits a pasted {@code "name=value; name2=value2"} header into the exact
+     * {@code Set-Cookie}-style strings to hand {@link CookieManager#setCookie},
+     * each carrying {@link #PERSIST_ATTRS}.
+     * <p>
+     * Pure and Android-free so {@code CookieImportHelperTest} can pin the two
+     * things that actually went wrong in the field: that a value containing
+     * {@code =} is not truncated at the first one, and that every emitted cookie
+     * carries a {@code Max-Age} — the difference between a cookie that survives
+     * a cold start and one that silently evaporates.
+     *
+     * @return one {@code "name=value; Max-Age=…; Path=/"} string per usable
+     *         pair, in input order; empty pairs and pairs with no {@code =} or
+     *         an empty name/value are dropped.
+     */
+    static java.util.List<String> persistableCookies(String rawCookieHeader) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String pair : rawCookieHeader.split(";")) {
             int eq = pair.indexOf('=');
             if (eq <= 0) continue;
             String name = pair.substring(0, eq).trim();
             String value = pair.substring(eq + 1).trim();
             if (name.isEmpty() || value.isEmpty()) continue;
-            cookieManager.setCookie(DouyinConstants.FEED_URL, name + "=" + value);
-            if (name.equals("sessionid")) sawNonEmptySessionId = true;
+            out.add(name + "=" + value + PERSIST_ATTRS);
         }
-        cookieManager.flush();
-        return sawNonEmptySessionId;
+        return out;
     }
 
     /**
