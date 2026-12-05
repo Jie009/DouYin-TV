@@ -101,4 +101,65 @@ public class MediaCacheStoreKeyTest {
         assertEquals(true, key.contains("/some/other/route.mp4"));
         assertEquals(false, key.contains("token=abc"));
     }
+
+    // ---- play gateway ------------------------------------------------------
+    //
+    // These URLs have no /video/tos/ path, so the content-addressed rule above
+    // would strip them to the bare endpoint and collapse every video onto one
+    // key. Since FeedVideo now prefers the gateway, that is the common case.
+
+    private static final String GATEWAY_A =
+            "https://www.douyin.com/aweme/v1/play/?video_id=v0d00fg10000dba89cnog65g44as5o80"
+                    + "&line=0&file_id=572b5ffe080b41a8831a51f905d7a4cd&sign=bd88724040681f196"
+                    + "&is_play_url=1&source=PackSourceEnum_FEED&biz_sign=NRPI9x";
+
+    /** A different aweme: different video_id and file_id. */
+    private static final String GATEWAY_OTHER =
+            "https://www.douyin.com/aweme/v1/play/?video_id=v0d00fg10000dba89cnog65g44zz999"
+                    + "&line=0&file_id=9e43d7bd3ace49038dd3261ced298e2a&sign=a37c4e11b2b2"
+                    + "&is_play_url=1&source=PackSourceEnum_FEED";
+
+    /** Same aweme and file_id, re-signed: signature and line differ only. */
+    private static final String GATEWAY_RESIGNED =
+            "https://www.douyin.com/aweme/v1/play/?video_id=v0d00fg10000dba89cnog65g44as5o80"
+                    + "&line=0&file_id=572b5ffe080b41a8831a51f905d7a4cd&sign=ffffffffffffffff"
+                    + "&is_play_url=1&source=PackSourceEnum_FEED&biz_sign=DIFFERENT";
+
+    private static final String GATEWAY_DASH =
+            "https://www.douyin.com/aweme/v1/play/dash/?video_id=v0d00fg10000dba89cnog65g44as5o80"
+                    + "&line=0&file_id=58041b5803dc4d8fa57e6766be04408c&sign=ad046fee"
+                    + "&is_play_url=1";
+
+    @Test
+    public void gatewayKeyDistinguishesDifferentVideos() {
+        assertNotEquals(
+                MediaCacheStore.canonicalKey(GATEWAY_A),
+                MediaCacheStore.canonicalKey(GATEWAY_OTHER));
+    }
+
+    /** Two gears of one aweme share video_id, so file_id must separate them. */
+    @Test
+    public void gatewayKeyUsesFileIdForGears() {
+        String lowGear = GATEWAY_A.replace("572b5ffe080b41a8831a51f905d7a4cd",
+                "20a7b8b97cca49dfa1758019776408b5");
+        assertNotEquals(
+                MediaCacheStore.canonicalKey(GATEWAY_A),
+                MediaCacheStore.canonicalKey(lowGear));
+    }
+
+    /** Re-signing must not orphan the cached bytes - the whole point of the key. */
+    @Test
+    public void gatewayKeySurvivesReSign() {
+        assertEquals(
+                MediaCacheStore.canonicalKey(GATEWAY_A),
+                MediaCacheStore.canonicalKey(GATEWAY_RESIGNED));
+    }
+
+    /** The split-stream gateway serves different bytes than the progressive one. */
+    @Test
+    public void gatewayAndDashGatewayDoNotCollide() {
+        assertNotEquals(
+                MediaCacheStore.canonicalKey(GATEWAY_A),
+                MediaCacheStore.canonicalKey(GATEWAY_DASH));
+    }
 }

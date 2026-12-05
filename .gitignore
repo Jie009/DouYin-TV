@@ -18,3 +18,8 @@ local.properties
 /.cache/
 .cursor/
 /capture/
+
+# Throwaway browser profile used by tools/webdriver to probe douyin by hand.
+# Holds a real login session, so it must never be committed.
+/tools/webdriver/profile/
+/tools/webdriver/out/

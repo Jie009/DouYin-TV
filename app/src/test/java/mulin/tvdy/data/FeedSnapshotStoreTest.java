@@ -124,6 +124,57 @@ public class FeedSnapshotStoreTest {
         assertEquals(20, back.size());
     }
 
+    /**
+     * The pin is what lets a snapshot survive overnight. Without it a file
+     * older than a few hours is discarded, which is exactly the "works while I
+     * test, slow on the next boot" report this pins down.
+     */
+    @Test
+    public void pinIsStoredWithItsAwemeId() throws Exception {
+        FeedVideo pinned = video("777", "d", null, "https://cdn.example/p.mp4", null, false, false);
+        String payload = FeedSnapshotStore.serialize(
+                java.util.Collections.singletonList(pinned),
+                new FeedSnapshotStore.Pin("777", "/video/tos/x", null, 0, 0));
+        assertNotNull(payload);
+        JSONObject root = new JSONObject(payload);
+        assertEquals("/video/tos/x", root.optString("pin", ""));
+        assertEquals("777", root.optString("pinId", ""));
+    }
+
+    /** A snapshot written without a pin must not gain one. */
+    @Test
+    public void unPinnedSnapshotHasNoPinFields() throws Exception {
+        FeedVideo v = video("1", "d", null, "https://cdn.example/p.mp4", null, false, false);
+        JSONObject root = new JSONObject(FeedSnapshotStore.serialize(
+                java.util.Collections.singletonList(v), null));
+        assertFalse(root.has("pin"));
+        assertFalse(root.has("pinId"));
+    }
+
+    /**
+     * The pinned entry comes first, whatever order the playlist was written in
+     * - a later pump capture re-orders the list, and the cold start must still
+     * open on the one video whose bytes are on disk.
+     */
+    @Test
+    public void pinnedItemIsHoistedToTheFront() {
+        List<FeedVideo> videos = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            videos.add(video("id" + i, "d", null,
+                    "https://cdn.example/p" + i + ".mp4", null, false, false));
+        }
+        List<FeedVideo> ordered = FeedSnapshotStore.hoistPinned(videos, "id2");
+        assertEquals("id2", ordered.get(0).awemeId);
+        assertEquals(3, ordered.size());
+        assertEquals("id0", ordered.get(1).awemeId);
+        assertEquals("id1", ordered.get(2).awemeId);
+
+        // Unknown id and already-first are both no-ops, not crashes.
+        assertEquals("id0", FeedSnapshotStore.hoistPinned(videos, "nope").get(0).awemeId);
+        assertEquals("id0", FeedSnapshotStore.hoistPinned(videos, "id0").get(0).awemeId);
+        assertTrue(FeedSnapshotStore.hoistPinned(videos, null) == videos);
+    }
+
     private static JSONArray itemsOf(String payload) throws Exception {
         assertNotNull(payload);
         JSONObject root = new JSONObject(payload);

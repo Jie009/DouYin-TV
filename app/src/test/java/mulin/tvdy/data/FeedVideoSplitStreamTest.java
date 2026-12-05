@@ -90,8 +90,6 @@ public class FeedVideoSplitStreamTest {
         bitRate.put(gear("540", 600000, 0,
                 "https://v26-web.douyinvod.com/lo.mp4?br=600&mime_type=video_mp4"));
         video.put("bit_rate", bitRate);
-        video.put("play_addr", urlList(
-                "https://www.douyin.com/aweme/v1/play/?video_id=x"));
 
         JSONObject item = new JSONObject();
         item.put("aweme_id", "1");
@@ -99,8 +97,43 @@ public class FeedVideoSplitStreamTest {
 
         FeedVideo fv = FeedVideo.fromAwemeItem(item);
         assertNotNull(fv);
-        assertTrue(fv.playUrl.contains("lo.mp4") || fv.playUrl.contains("br=600"));
-        assertEquals(600, Integer.parseInt(FeedVideo.extractQueryParam(fv.playUrlCandidates.get(0), "br")));
+        assertEquals("https://v26-web.douyinvod.com/lo.mp4?br=600&mime_type=video_mp4",
+                fv.playUrlCandidates.get(0));
+    }
+
+    /**
+     * The play gateway outranks every direct CDN mirror, even a lower-bitrate
+     * one. Measured on the TV and reproduced off-device on 2026-10-31: the CDN
+     * host douyin hands back is a per-identity lottery and 7 of 8 freshly
+     * registered identities got a host that 403s every play URL, while the
+     * {@code /aweme/v1/play/} gateway for the same item answered 206. A direct
+     * mirror first means the player fails, then walks the whole ladder, before
+     * reaching the URL that would have worked immediately.
+     */
+    @Test
+    public void muxedPrefersPlayGatewayOverAnyDirectMirror() throws Exception {
+        String gateway = "https://www.douyin.com/aweme/v1/play/"
+                + "?video_id=v0d00fg&file_id=572b5ffe&sign=bd88&is_play_url=1";
+        JSONObject video = new JSONObject();
+        JSONArray bitRate = new JSONArray();
+        // A genuinely lower-bitrate direct mirror, to prove br does not win.
+        bitRate.put(gear("540", 600000, 0,
+                "https://v3-web-prime.douyinvod.com/lo.mp4?br=600&mime_type=video_mp4"));
+        video.put("bit_rate", bitRate);
+        video.put("play_addr", urlList(
+                "https://v3-web-prime.douyinvod.com/osXwXB8/?br=1681&mime_type=video_mp4",
+                gateway));
+
+        JSONObject item = new JSONObject();
+        item.put("aweme_id", "1");
+        item.put("video", video);
+
+        FeedVideo fv = FeedVideo.fromAwemeItem(item);
+        assertNotNull(fv);
+        assertEquals(gateway, fv.playUrl);
+        // ...and the direct mirrors are still there to fall back to.
+        assertTrue(fv.playUrlCandidates.contains(
+                "https://v3-web-prime.douyinvod.com/lo.mp4?br=600&mime_type=video_mp4"));
     }
 
     /**
@@ -181,6 +214,52 @@ public class FeedVideoSplitStreamTest {
         assertFalse("expected split from media-video + audio_meta.main_url", splits.isEmpty());
         assertEquals(videoUrl, splits.get(0).videoUrl);
         assertEquals(audioUrl, splits.get(0).audioUrl);
+    }
+
+    /**
+     * A gear whose split video track is only reachable through the
+     * {@code /play/dash/} gateway still produces a pair - and carries the gear's
+     * codec flag, which the gateway URL itself cannot express. Measured
+     * 2026-10-31: the direct {@code media-video-*} mirror 403s on an identity
+     * issued a dead CDN host while the dash gateway resolved the same track, so
+     * this is the case that currently plays on the TV.
+     */
+    @Test
+    public void splitPrefersDashGatewayAndKeepsGearCodecFlag() throws Exception {
+        String dashGateway = "https://www.douyin.com/aweme/v1/play/dash/"
+                + "?video_id=v0d00fg&line=0&file_id=58041b58&sign=ad04&is_play_url=1";
+        String avcMirror = "https://v3-web-prime.douyinvod.com/tos/cn/x/media-video-avc1/"
+                + "?br=518&mime_type=video_mp4";
+        String audioGateway = "https://www.douyin.com/aweme/v1/play/"
+                + "?video_id=v0d00fg&line=0&file_id=b78be0d7&sign=ff11";
+
+        JSONObject video = new JSONObject();
+        JSONArray bitRate = new JSONArray();
+        // HEVC gear: the gateway inherits hevc=true from the gear, not the URL.
+        JSONObject hevcGear = new JSONObject();
+        hevcGear.put("gear_name", "adapt_lowest_4_1");
+        hevcGear.put("bit_rate", 698016);
+        hevcGear.put("is_h265", 1);
+        hevcGear.put("play_addr", urlList(avcMirror, dashGateway));
+        bitRate.put(hevcGear);
+        video.put("bit_rate", bitRate);
+
+        JSONObject urlListObj = new JSONObject();
+        urlListObj.put("main_url", "https://v3-web-prime.douyinvod.com/tos/cn/y/media-audio-und-mp4a/");
+        urlListObj.put("fallback_url", audioGateway);
+        JSONObject audioMeta = new JSONObject();
+        audioMeta.put("bitrate", 193533);
+        audioMeta.put("url_list", urlListObj);
+        video.put("bit_rate_audio", new JSONArray().put(
+                new JSONObject().put("audio_meta", audioMeta)));
+
+        List<FeedVideo.SplitPlayUrl> splits = FeedVideo.collectSplitPlayUrls(video);
+        assertFalse(splits.isEmpty());
+        assertEquals(dashGateway, splits.get(0).videoUrl);
+        // Prefers the gateway audio too, which is not tied to a CDN host.
+        assertEquals(audioGateway, splits.get(0).audioUrl);
+        assertTrue("gateway split track must inherit the gear's HEVC flag",
+                splits.get(0).hevc);
     }
 
     @Test
